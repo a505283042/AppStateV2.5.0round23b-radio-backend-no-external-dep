@@ -2,6 +2,7 @@
 
 #include <WiFi.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
 #include <SdFat.h>
 #include <vector>
 #include <cstring>
@@ -2157,14 +2158,12 @@ static bool web_nas_parse_source_line(const String& raw,
   }
 
   source.relative_path = web_nas_normalize_path(source.relative_path);
-  source.list_name = web_nas_normalize_path(source.list_name);
+  // One supported NAS catalog layout: FakePod_Custom V2.
+  source.list_name = "_FakePod/music-index";
   if (source.name.isEmpty()) {
     source.name = source.relative_path.length()
         ? source.relative_path
         : String("NAS音乐");
-  }
-  if (source.list_name.isEmpty() || source.list_name == "net_music.txt") {
-    source.list_name = "_FakePod/music-index";
   }
 
   String item_error;
@@ -2486,6 +2485,481 @@ static bool web_load_nas_config(String& base_url,
   return true;
 }
 
+
+static constexpr size_t kWebNasMaxWebDavXmlBytes = 256U * 1024U;
+static constexpr size_t kWebNasMaxBrowseFolders = 100U;
+
+struct WebNasBrowseFolder {
+  String name;
+  String path;
+};
+
+static int web_nas_hex_value(char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static String web_nas_xml_unescape(const String& raw)
+{
+  String decoded;
+  decoded.reserve(raw.length() + 1U);
+  for (size_t i = 0; i < raw.length(); ++i) {
+    if (raw[i] == '&') {
+      const int semi = raw.indexOf(';', static_cast<int>(i + 1U));
+      if (semi > static_cast<int>(i) && semi - static_cast<int>(i) <= 8) {
+        const String entity = raw.substring(i, static_cast<size_t>(semi + 1));
+        if (entity == "&amp;") decoded += '&';
+        else if (entity == "&lt;") decoded += '<';
+        else if (entity == "&gt;") decoded += '>';
+        else if (entity == "&quot;") decoded += '"';
+        else if (entity == "&apos;") decoded += '\'';
+        else decoded += entity;
+        i = static_cast<size_t>(semi);
+        continue;
+      }
+    }
+    decoded += raw[i];
+  }
+  return decoded;
+}
+
+static String web_nas_url_decode_path(const String& raw)
+{
+  String decoded;
+  decoded.reserve(raw.length() + 1U);
+  for (size_t i = 0; i < raw.length(); ++i) {
+    if (raw[i] == '%' && i + 2U < raw.length()) {
+      const int hi = web_nas_hex_value(raw[i + 1U]);
+      const int lo = web_nas_hex_value(raw[i + 2U]);
+      if (hi >= 0 && lo >= 0) {
+        decoded += static_cast<char>((hi << 4) | lo);
+        i += 2U;
+        continue;
+      }
+    }
+    decoded += raw[i];
+  }
+  return decoded;
+}
+
+static String web_nas_encode_path(const String& raw)
+{
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  String encoded;
+  if (!encoded.reserve(raw.length() * 3U + 1U)) return String();
+  for (size_t i = 0; i < raw.length(); ++i) {
+    const uint8_t ch = static_cast<uint8_t>(raw[i]);
+    const bool unreserved =
+        (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' ||
+        ch == '_' || ch == '~';
+    if (unreserved || ch == '/') {
+      encoded += static_cast<char>(ch);
+    } else {
+      encoded += '%';
+      encoded += kHex[(ch >> 4U) & 0x0FU];
+      encoded += kHex[ch & 0x0FU];
+    }
+  }
+  return encoded;
+}
+
+static bool web_nas_xml_next_element(const String& xml,
+                                     const char* wanted_local_name,
+                                     size_t& cursor,
+                                     String& value)
+{
+  value.remove(0);
+  while (cursor < xml.length()) {
+    const int open = xml.indexOf('<', static_cast<int>(cursor));
+    if (open < 0) return false;
+    const int close = xml.indexOf('>', open + 1);
+    if (close < 0) return false;
+
+    String tag = xml.substring(static_cast<size_t>(open + 1),
+                               static_cast<size_t>(close));
+    tag.trim();
+    cursor = static_cast<size_t>(close + 1);
+    if (!tag.length() || tag.startsWith("/") ||
+        tag.startsWith("!") || tag.startsWith("?")) {
+      continue;
+    }
+
+    const bool self_closing = tag.endsWith("/");
+    if (self_closing) tag.remove(tag.length() - 1U);
+    const int space = tag.indexOf(' ');
+    if (space >= 0) tag.remove(static_cast<size_t>(space));
+    const int tab = tag.indexOf('\t');
+    if (tab >= 0) tag.remove(static_cast<size_t>(tab));
+    if (!tag.length()) continue;
+
+    String local_name = tag;
+    const int colon = local_name.lastIndexOf(':');
+    if (colon >= 0) local_name = local_name.substring(static_cast<size_t>(colon + 1));
+    if (!local_name.equalsIgnoreCase(wanted_local_name)) continue;
+
+    if (self_closing) return true;
+    const String closing_tag = String("</") + tag + ">";
+    const int closing = xml.indexOf(closing_tag, static_cast<int>(cursor));
+    if (closing < 0) return false;
+    value = xml.substring(cursor, static_cast<size_t>(closing));
+    cursor = static_cast<size_t>(closing) + closing_tag.length();
+    return true;
+  }
+  return false;
+}
+
+static bool web_nas_xml_has_element(const String& xml, const char* local_name)
+{
+  size_t cursor = 0;
+  String value;
+  return web_nas_xml_next_element(xml, local_name, cursor, value);
+}
+
+static String web_nas_href_to_relative_path(String href)
+{
+  href = web_nas_xml_unescape(href);
+  href.trim();
+
+  const int scheme = href.indexOf("://");
+  if (scheme >= 0) {
+    const int slash = href.indexOf('/', scheme + 3);
+    href = slash >= 0 ? href.substring(static_cast<size_t>(slash)) : String("/");
+  } else if (!href.startsWith("/")) {
+    href = String("/") + href;
+  }
+
+  const int query = href.indexOf('?');
+  if (query >= 0) href.remove(static_cast<size_t>(query));
+  const int fragment = href.indexOf('#');
+  if (fragment >= 0) href.remove(static_cast<size_t>(fragment));
+
+  return web_nas_normalize_path(web_nas_url_decode_path(href));
+}
+
+static bool web_nas_build_webdav_root_url(const String& raw_host,
+                                          const String& raw_port,
+                                          String& root_url,
+                                          String* error)
+{
+  root_url.remove(0);
+  const String host = web_trim_copy(raw_host);
+  const String port_text = web_trim_copy(raw_port);
+  if (!web_nas_text_valid(host, 253U, false) ||
+      host.startsWith("http://") || host.startsWith("https://")) {
+    return web_nas_set_error(error, "NAS地址只填写IP或域名，不要填写协议、端口或目录");
+  }
+
+  for (size_t i = 0; i < host.length(); ++i) {
+    const char ch = host[i];
+    const bool valid =
+        (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' ||
+        ch == ':' || ch == '[' || ch == ']';
+    if (!valid) {
+      return web_nas_set_error(error, "NAS地址包含无效字符；地址栏只填写IP或域名");
+    }
+  }
+
+  if (!port_text.length()) {
+    return web_nas_set_error(error, "请填写WebDAV端口");
+  }
+  for (size_t i = 0; i < port_text.length(); ++i) {
+    if (port_text[i] < '0' || port_text[i] > '9') {
+      return web_nas_set_error(error, "WebDAV端口必须是1到65535之间的数字");
+    }
+  }
+  char* end = nullptr;
+  const unsigned long port = strtoul(port_text.c_str(), &end, 10);
+  if (end == port_text.c_str() || *end != '\0' || port == 0UL || port > 65535UL) {
+    return web_nas_set_error(error, "WebDAV端口必须是1到65535之间的数字");
+  }
+
+  String host_for_url = host;
+  if (host.indexOf(':') >= 0 &&
+      !(host.startsWith("[") && host.endsWith("]"))) {
+    host_for_url = String("[") + host + "]";
+  }
+  root_url.reserve(host_for_url.length() + 20U);
+  root_url = "http://";
+  root_url += host_for_url;
+  root_url += ':';
+  root_url += String(static_cast<unsigned>(port));
+  root_url += '/';
+  return true;
+}
+
+static void web_nas_load_saved_credentials(String& saved_username,
+                                           String& saved_password)
+{
+  saved_username.remove(0);
+  saved_password.remove(0);
+  if (!storage_is_ready()) return;
+
+  String text;
+  if (!web_nas_read_pending_text(SystemPaths::kNetMusicBase,
+                                 kWebNasBaseConfigMaxBytes,
+                                 text)) {
+    bool missing = false;
+    String read_error;
+    if (!web_nas_read_file_text(SystemPaths::kNetMusicBase,
+                                kWebNasBaseConfigMaxBytes,
+                                text,
+                                &missing,
+                                &read_error) || missing) {
+      return;
+    }
+  }
+
+  String old_base;
+  (void)web_nas_parse_base_text(text,
+                                old_base,
+                                &saved_username,
+                                &saved_password,
+                                nullptr);
+}
+
+static bool web_nas_parse_webdav_request(String& root_url,
+                                         String& username,
+                                         String& password,
+                                         String& path,
+                                         String& error)
+{
+  if (!web_nas_build_webdav_root_url(s_server.arg("host"),
+                                     s_server.arg("port"),
+                                     root_url,
+                                     &error)) {
+    return false;
+  }
+
+  username = web_trim_copy(s_server.arg("username"));
+  password = s_server.arg("password");
+  path = web_nas_normalize_path(s_server.arg("path"));
+  if (!web_nas_text_valid(username, 63U, true) ||
+      !web_nas_text_valid(password, 95U, true)) {
+    error = "WebDAV用户名最多63字节，密码最多95字节";
+    return false;
+  }
+  if (!username.length() && password.length()) {
+    error = "填写密码时必须同时填写用户名";
+    return false;
+  }
+  if (!web_nas_text_valid(path, kWebNasMaxRelativePathBytes, true) ||
+      !web_nas_relative_path_safe(path)) {
+    error = "目录路径无效";
+    return false;
+  }
+
+  if (username.length() && !password.length()) {
+    String saved_username;
+    String saved_password;
+    web_nas_load_saved_credentials(saved_username, saved_password);
+    if (saved_username == username && saved_password.length()) {
+      password = saved_password;
+    } else if (saved_username.length() && saved_username != username) {
+      error = "用户名已更改，请输入新的WebDAV密码";
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool web_nas_webdav_list_directory(const String& root_url,
+                                          const String& username,
+                                          const String& password,
+                                          const String& path,
+                                          String& result_json,
+                                          String& error,
+                                          int& http_error)
+{
+  result_json.remove(0);
+  error.remove(0);
+  http_error = 502;
+  if (!WiFi.isConnected()) {
+    error = "设备尚未连接WiFi";
+    http_error = 503;
+    return false;
+  }
+
+  String request_url = root_url;
+  const String normalized_path = web_nas_normalize_path(path);
+  if (normalized_path.length()) {
+    const String encoded_path = web_nas_encode_path(normalized_path);
+    if (!encoded_path.length()) {
+      error = "目录路径编码失败";
+      return false;
+    }
+    request_url += encoded_path;
+    if (!request_url.endsWith("/")) request_url += '/';
+  }
+
+  static const char kPropfindBody[] =
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+      "<d:propfind xmlns:d=\"DAV:\"><d:prop>"
+      "<d:resourcetype/><d:displayname/>"
+      "</d:prop></d:propfind>";
+
+  HTTPClient http;
+  http.setTimeout(9000);
+  http.setReuse(false);
+  if (!http.begin(request_url)) {
+    error = "无法建立WebDAV连接，请检查地址和端口";
+    return false;
+  }
+  if (username.length()) http.setAuthorization(username.c_str(), password.c_str());
+  http.addHeader("Depth", "1");
+  http.addHeader("Content-Type", "application/xml; charset=utf-8");
+  http.addHeader("Accept", "application/xml, text/xml");
+  http.addHeader("Cache-Control", "no-cache");
+
+  const int code = http.sendRequest(
+      "PROPFIND",
+      reinterpret_cast<uint8_t*>(const_cast<char*>(kPropfindBody)),
+      sizeof(kPropfindBody) - 1U);
+  if (code != 207 && code != 200) {
+    if (code == 401 || code == 403) {
+      error = "WebDAV登录失败：用户名或密码错误，或账号没有目录访问权限";
+      http_error = 401;
+    } else if (code == 404) {
+      error = "WebDAV目录不存在；请检查NAS地址、端口或服务路径";
+      http_error = 404;
+    } else if (code == 405 || code == 501) {
+      error = "NAS服务器不支持WebDAV PROPFIND目录浏览";
+      http_error = 502;
+    } else {
+      error = String("WebDAV连接失败，HTTP状态码：") + String(code);
+    }
+    http.end();
+    return false;
+  }
+
+  const int content_size = http.getSize();
+  if (content_size > 0 &&
+      static_cast<size_t>(content_size) > kWebNasMaxWebDavXmlBytes) {
+    http.end();
+    error = "目录列表响应过大；请从更具体的NAS目录开始浏览";
+    return false;
+  }
+  String xml = http.getString();
+  http.end();
+  if (!xml.length() || xml.length() > kWebNasMaxWebDavXmlBytes) {
+    error = "WebDAV目录列表为空或响应超过256KB";
+    return false;
+  }
+
+  std::vector<WebNasBrowseFolder> folders;
+  folders.reserve(24U);
+  bool truncated = false;
+  size_t response_cursor = 0;
+  String response_block;
+  while (web_nas_xml_next_element(xml, "response",
+                                 response_cursor, response_block)) {
+    size_t inner_cursor = 0;
+    String href;
+    if (!web_nas_xml_next_element(response_block, "href",
+                                  inner_cursor, href)) {
+      continue;
+    }
+    if (!web_nas_xml_has_element(response_block, "collection")) continue;
+
+    String child_path = web_nas_href_to_relative_path(href);
+    if (!web_nas_relative_path_safe(child_path)) continue;
+    if (child_path == normalized_path) continue;
+
+    String relative_child;
+    if (normalized_path.length()) {
+      const String prefix = normalized_path + '/';
+      if (!child_path.startsWith(prefix)) continue;
+      relative_child = child_path.substring(prefix.length());
+    } else {
+      relative_child = child_path;
+    }
+    if (!relative_child.length() || relative_child.indexOf('/') >= 0) continue;
+
+    bool duplicate = false;
+    for (const WebNasBrowseFolder& folder : folders) {
+      if (folder.path == child_path) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+
+    if (folders.size() >= kWebNasMaxBrowseFolders) {
+      truncated = true;
+      break;
+    }
+    WebNasBrowseFolder folder;
+    folder.name = relative_child;
+    folder.path = child_path;
+    folders.push_back(folder);
+  }
+
+  result_json.reserve(2048U + folders.size() * 160U);
+  result_json = "{\"ok\":true,\"path\":\"";
+  result_json += web_json_escape(normalized_path);
+  result_json += "\",\"folders\":[";
+  for (size_t i = 0; i < folders.size(); ++i) {
+    if (i) result_json += ',';
+    result_json += "{\"name\":\"";
+    result_json += web_json_escape(folders[i].name);
+    result_json += "\",\"path\":\"";
+    result_json += web_json_escape(folders[i].path);
+    result_json += "\"}";
+  }
+  result_json += "],\"truncated\":";
+  result_json += truncated ? "true" : "false";
+  result_json += '}';
+  http_error = 200;
+  return true;
+}
+
+static void web_handle_nas_webdav_common(bool browse)
+{
+  String root_url;
+  String username;
+  String password;
+  String path;
+  String error;
+  if (!web_nas_parse_webdav_request(root_url,
+                                    username,
+                                    password,
+                                    path,
+                                    error)) {
+    web_send_json_err(error.c_str(), 400);
+    return;
+  }
+
+  if (!browse) path.remove(0);
+  String json;
+  int http_error = 502;
+  if (!web_nas_webdav_list_directory(root_url,
+                                     username,
+                                     password,
+                                     path,
+                                     json,
+                                     error,
+                                     http_error)) {
+    web_send_json_err(error.c_str(), http_error);
+    return;
+  }
+  web_send_no_cache_headers();
+  s_server.send(200, "application/json; charset=utf-8", json);
+}
+
+static void web_handle_nas_webdav_connect()
+{
+  web_handle_nas_webdav_common(false);
+}
+
+static void web_handle_nas_webdav_browse()
+{
+  web_handle_nas_webdav_common(true);
+}
+
 static bool web_serialize_nas_base(const String& base_url,
                                    const String& username,
                                    const String& password,
@@ -2612,10 +3086,8 @@ static bool web_parse_nas_save_request(
     WebNasConfigSource source{};
     source.name = web_trim_copy(web_nas_arg(i, "name"));
     source.relative_path = web_nas_normalize_path(web_nas_arg(i, "path"));
-    source.list_name = web_nas_normalize_path(web_nas_arg(i, "list"));
-    if (source.list_name.isEmpty() || source.list_name == "net_music.txt") {
-      source.list_name = "_FakePod/music-index";
-    }
+    // FakePod V2 catalog layout is fixed; users choose only the music root.
+    source.list_name = "_FakePod/music-index";
 
     String source_error;
     if (!web_nas_source_valid(source, &source_error)) {
@@ -2917,7 +3389,6 @@ static void web_handle_nas_config_get()
   head += "\",\"password_set\":";
   head += password.length() ? "true" : "false";
   head += ",\"base_pending\":";
-  head += "\",\"base_pending\":";
   head += base_pending ? "true" : "false";
   head += ",\"sources_pending\":";
   head += sources_pending ? "true" : "false";
@@ -6613,6 +7084,8 @@ static void web_setup_routes() {
   s_server.on("/api/config/radios", HTTP_GET, web_handle_radio_config_get);
   s_server.on("/api/config/radios/save", HTTP_POST, web_handle_radio_config_save);
   s_server.on("/api/config/nas", HTTP_GET, web_handle_nas_config_get);
+  s_server.on("/api/config/nas/connect", HTTP_POST, web_handle_nas_webdav_connect);
+  s_server.on("/api/config/nas/browse", HTTP_POST, web_handle_nas_webdav_browse);
   s_server.on("/api/config/nas/save", HTTP_POST, web_handle_nas_config_save);
   s_server.on("/api/config/nas/apply", HTTP_POST, web_handle_nas_config_apply);
   s_server.on("/api/config/assets", HTTP_GET, web_handle_system_assets_get);

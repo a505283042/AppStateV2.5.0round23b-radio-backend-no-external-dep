@@ -355,10 +355,8 @@ static bool parse_source_line(const String& raw, NetMusicSourceInfo& source) {
   }
 
   source.relative_path = normalize_relative_path(source.relative_path);
-  source.list_name = normalize_relative_path(source.list_name);
-  if (!source.list_name.length() || source.list_name == "net_music.txt") {
-    source.list_name = kDefaultCatalogDirectory;
-  }
+  // Read only the FakePod_Custom V2 catalog directory; ignore legacy list paths.
+  source.list_name = kDefaultCatalogDirectory;
   if (!source.name.length()) {
     source.name = source.relative_path.length() ? source.relative_path : String("NAS音乐");
   }

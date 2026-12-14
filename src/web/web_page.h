@@ -1541,6 +1541,16 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
     .nas-field label{font-size:13px;color:#bbb}
     .nas-field input{width:100%}
     .nas-path-field{grid-column:1 / -1}
+    .nas-connection-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(100px,1fr);gap:10px 12px;margin-bottom:10px}
+    .nas-browser{border:1px solid #343434;border-radius:12px;background:#101820;padding:12px;margin:12px 0}
+    .nas-browser[hidden]{display:none}
+    .nas-browser-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+    .nas-browser-path{font-weight:700;overflow-wrap:anywhere}
+    .nas-browser-list{display:flex;flex-direction:column;gap:7px;max-height:280px;overflow:auto}
+    .nas-browser-list button{width:100%;justify-content:flex-start;text-align:left;padding:9px 12px;background:#25364a}
+    .nas-login-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0 12px}
+    .nas-login-row .muted{min-width:0;overflow-wrap:anywhere}
+    @media(max-width:560px){.nas-connection-grid{grid-template-columns:1fr}}
     .nas-active-row{display:flex;align-items:center;gap:8px;margin-top:12px;color:#ddd}
     .nas-active-badge{display:inline-flex;padding:3px 8px;border-radius:999px;background:#1f4e78;color:#c7e5ff;font-size:12px}
     .nas-empty{border:1px dashed #444;border-radius:12px;padding:18px;text-align:center;color:#999}
@@ -1631,10 +1641,27 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
           <div class="setting-body">
             <div class="row"><label>根地址文件</label><div class="status-value" id="nasBasePathText">/System/config/net_music_base.txt</div></div>
             <div class="row"><label>曲库源文件</label><div class="status-value" id="nasSourcesPathText">/System/config/net_music_sources.txt</div></div>
-            <div class="row"><label for="nasBaseUrl">WebDAV 音乐根 URL</label><input id="nasBaseUrl" type="text" maxlength="768" autocomplete="off" placeholder="http://192.168.1.105:5005/Music/"></div>
-            <div class="row"><label for="nasUsername">WebDAV 用户名</label><input id="nasUsername" type="text" maxlength="63" autocomplete="username" placeholder="可选"></div>
-            <div class="row"><label for="nasPassword">WebDAV 密码</label><input id="nasPassword" type="password" maxlength="95" autocomplete="new-password" placeholder="留空保持已保存密码"></div>
-            <div class="row"><label for="nasClearPassword">密码管理</label><label><input id="nasClearPassword" type="checkbox"> 清除已保存密码</label></div>
+            <div class="nas-connection-grid">
+              <div class="nas-field"><label for="nasHost">NAS 地址（IP 或域名）</label><input id="nasHost" type="text" maxlength="253" autocomplete="off" placeholder="192.168.1.105"></div>
+              <div class="nas-field"><label for="nasPort">WebDAV 端口</label><input id="nasPort" type="number" min="1" max="65535" value="5005" inputmode="numeric"></div>
+              <div class="nas-field"><label for="nasUsername">WebDAV 用户名</label><input id="nasUsername" type="text" maxlength="63" autocomplete="username" placeholder="可选"></div>
+              <div class="nas-field"><label for="nasPassword">WebDAV 密码</label><input id="nasPassword" type="password" maxlength="95" autocomplete="current-password" placeholder="如已保存可留空"></div>
+            </div>
+            <div class="row"><label for="nasClearPassword">密码管理</label><label><input id="nasClearPassword" type="checkbox"> 保存时清除已保存密码</label></div>
+            <div class="nas-login-row">
+              <button id="nasLoginBtn" onclick="loginNasWebdav()">登录 WebDAV</button>
+              <span class="muted" id="nasLoginStatus">请先填写地址、端口和账号，然后登录</span>
+            </div>
+            <div class="nas-browser" id="nasBrowserPanel" hidden>
+              <div class="nas-browser-head">
+                <div class="nas-browser-path" id="nasBrowserPath">当前目录：/</div>
+                <div class="actions">
+                  <button class="secondary" id="nasBrowserUpBtn" onclick="nasBrowserGoUp()">上一级</button>
+                  <button id="nasBrowserChooseBtn" onclick="chooseNasBrowserDirectory()">选择当前目录</button>
+                </div>
+              </div>
+              <div class="nas-browser-list" id="nasBrowserList"></div>
+            </div>
             <div class="config-list-heading"><span>NAS 曲库源</span><span class="config-list-count" id="nasSourceCount">0 个</span></div>
             <div id="nasSourceList" class="nas-list"></div>
             <div class="actions">
@@ -1646,7 +1673,7 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
               <button id="nasSaveBtn" onclick="saveNasConfig(false)">保存配置</button>
               <button class="warn" id="nasApplyBtn" onclick="saveNasConfig(true)">保存并应用</button>
             </div>
-            <div class="muted" id="nasConfigMessage" style="margin-top:10px">使用 FakePod_Custom 生成 FakePod V2 曲库：music_index_v2.bin、music_manifest_v2.bin、fakepod_catalog.meta，放在音乐目录下的 _FakePod/music-index。设备按 WebDAV GET 同步索引，播放时按原始相对路径读取音频。仅支持 HTTP Basic Auth；密码留空保持原值。</div>
+            <div class="muted" id="nasConfigMessage" style="margin-top:10px">先登录 WebDAV，再通过目录浏览选择音乐根目录。曲库索引目录固定为所选音乐目录下的 _FakePod/music-index，直接读取 FakePod_Custom 生成的 V2 曲库。当前固件使用 HTTP Basic Auth，请仅在可信局域网内连接。</div>
           </div>
         </details>
 
@@ -1943,6 +1970,9 @@ let nasConfigBusy = false;
 let nasConfigMaxSources = 8;
 let nasConfigSources = [];
 let nasConfigActiveIndex = 0;
+let nasWebdavSession = null;
+let nasBrowserPath = '';
+let nasBrowseTargetIndex = 0;
 
 function setWifiConfigBusy(busy){
   wifiConfigBusy = !!busy;
@@ -2601,20 +2631,200 @@ async function saveRadioConfig(){
   }
 }
 
+
+function nasCurrentConnectionFields(){
+  const host = document.getElementById('nasHost');
+  const port = document.getElementById('nasPort');
+  const username = document.getElementById('nasUsername');
+  const password = document.getElementById('nasPassword');
+  const clearPassword = document.getElementById('nasClearPassword');
+  return {
+    host:(host ? host.value : '').trim(),
+    port:(port ? port.value : '').trim(),
+    username:(username ? username.value : '').trim(),
+    password:password ? password.value : '',
+    clear_password:clearPassword && clearPassword.checked ? '1' : '0'
+  };
+}
+
+function nasWebdavSessionMatchesForm(){
+  if(!nasWebdavSession) return false;
+  const fields = nasCurrentConnectionFields();
+  return fields.host === nasWebdavSession.host &&
+         fields.port === nasWebdavSession.port &&
+         fields.username === nasWebdavSession.username &&
+         fields.password === nasWebdavSession.password;
+}
+
+async function nasWebdavPost(endpoint,path){
+  if(!nasWebdavSessionMatchesForm()) throw new Error('连接信息已变化，请重新登录WebDAV');
+  const fields = nasCurrentConnectionFields();
+  const params = new URLSearchParams();
+  params.set('host',nasWebdavSession.host);
+  params.set('port',nasWebdavSession.port);
+  params.set('username',nasWebdavSession.username);
+  params.set('password',nasWebdavSession.password);
+  params.set('clear_password',fields.clear_password);
+  params.set('path',path || '');
+  const r = await fetchWithTimeout(endpoint,{
+    method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},
+    body:params.toString()
+  },15000);
+  const j = await r.json();
+  if(!j || !j.ok) throw new Error((j && (j.message || j.error)) || 'WebDAV请求失败');
+  return j;
+}
+
+function renderNasBrowser(result){
+  const panel = document.getElementById('nasBrowserPanel');
+  const pathLabel = document.getElementById('nasBrowserPath');
+  const list = document.getElementById('nasBrowserList');
+  const up = document.getElementById('nasBrowserUpBtn');
+  if(!panel || !list) return;
+  panel.hidden = false;
+  nasBrowserPath = result.path || '';
+  if(pathLabel){
+    pathLabel.textContent = '当前目录：/' + nasBrowserPath +
+      (result.truncated ? '（仅显示前100个文件夹）' : '');
+  }
+  if(up) up.disabled = !nasBrowserPath || nasConfigBusy;
+  list.textContent = '';
+  const folders = Array.isArray(result.folders) ? result.folders : [];
+  if(!folders.length){
+    const empty = document.createElement('div');
+    empty.className = 'nas-empty';
+    empty.textContent = '此目录下没有可浏览的子文件夹。可以直接选择当前目录作为音乐根目录。';
+    list.appendChild(empty);
+  }else{
+    folders.forEach(folder=>{
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'secondary';
+      button.textContent = '📁  ' + (folder.name || folder.path || '未命名文件夹');
+      button.onclick = ()=>browseNasDirectory(folder.path || '');
+      list.appendChild(button);
+    });
+  }
+  setNasConfigBusy(nasConfigBusy);
+}
+
+async function loginNasWebdav(){
+  if(nasConfigBusy) return;
+  const fields = nasCurrentConnectionFields();
+  const status = document.getElementById('nasLoginStatus');
+  if(!fields.host || !fields.port){
+    if(status) status.textContent = '请填写NAS地址和WebDAV端口';
+    return;
+  }
+  setNasConfigBusy(true);
+  if(status) status.textContent = '正在连接并验证WebDAV账号...';
+  try{
+    const params = new URLSearchParams();
+    params.set('host',fields.host);
+    params.set('port',fields.port);
+    params.set('username',fields.username);
+    params.set('password',fields.password);
+    params.set('clear_password',fields.clear_password);
+    params.set('path','');
+    const r = await fetchWithTimeout('/api/config/nas/connect',{
+      method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},
+      body:params.toString()
+    },18000);
+    const j = await r.json();
+    if(!j || !j.ok) throw new Error((j && (j.message || j.error)) || 'WebDAV登录失败');
+    nasWebdavSession = {
+      host:fields.host,port:fields.port,
+      username:fields.username,password:fields.password
+    };
+    nasBrowseTargetIndex = nasConfigActiveIndex;
+    renderNasBrowser(j);
+    if(status) status.textContent = 'WebDAV登录成功，可以浏览并选择音乐目录';
+  }catch(e){
+    nasWebdavSession = null;
+    const panel = document.getElementById('nasBrowserPanel');
+    if(panel) panel.hidden = true;
+    if(status) status.textContent = '登录失败：' + (e.message || '连接错误');
+  }finally{
+    setNasConfigBusy(false);
+  }
+}
+
+async function browseNasDirectory(path){
+  if(nasConfigBusy) return;
+  if(!nasWebdavSessionMatchesForm()){
+    alert('请先登录WebDAV；连接信息修改后需要重新登录。');
+    return;
+  }
+  const status = document.getElementById('nasLoginStatus');
+  setNasConfigBusy(true);
+  if(status) status.textContent = '正在读取目录：/' + (path || '');
+  try{
+    const result = await nasWebdavPost('/api/config/nas/browse',path || '');
+    renderNasBrowser(result);
+    if(status) status.textContent = '目录读取成功';
+  }catch(e){
+    if(status) status.textContent = '目录读取失败：' + (e.message || '网络错误');
+  }finally{
+    setNasConfigBusy(false);
+  }
+}
+
+function nasBrowserGoUp(){
+  if(!nasBrowserPath) return;
+  const parts = nasBrowserPath.split('/').filter(Boolean);
+  parts.pop();
+  browseNasDirectory(parts.join('/'));
+}
+
+function browseNasSourceDirectory(index){
+  if(nasConfigBusy) return;
+  syncNasConfigFromDom();
+  if(!nasWebdavSessionMatchesForm()){
+    alert('请先登录WebDAV；登录成功后才能浏览选择目录。');
+    return;
+  }
+  if(index < 0 || index >= nasConfigSources.length) return;
+  nasBrowseTargetIndex = index;
+  const source = nasConfigSources[index];
+  browseNasDirectory(source.relative_path || '');
+}
+
+function chooseNasBrowserDirectory(){
+  if(nasConfigBusy || !nasWebdavSessionMatchesForm()) return;
+  syncNasConfigFromDom();
+  const index = nasBrowseTargetIndex;
+  if(index < 0 || index >= nasConfigSources.length) return;
+  const source = nasConfigSources[index];
+  source.relative_path = nasBrowserPath || '';
+  source.list_name = '_FakePod/music-index';
+  if(!source.name.trim()){
+    const parts = source.relative_path.split('/').filter(Boolean);
+    source.name = parts.length ? parts[parts.length - 1] : 'NAS音乐';
+  }
+  renderNasSources();
+  const status = document.getElementById('nasLoginStatus');
+  if(status) status.textContent = '已选择音乐目录：/' + source.relative_path +
+    '；索引目录固定为 _FakePod/music-index';
+  const message = document.getElementById('nasConfigMessage');
+  if(message) message.textContent = '音乐目录已选择。保存并应用后，播放器会从该目录下的 _FakePod/music-index 同步 FakePod V2 曲库。';
+}
+
 function setNasConfigBusy(busy){
   nasConfigBusy = !!busy;
-  ['nasAddBtn','nasReloadBtn','nasSaveBtn','nasApplyBtn'].forEach(id=>{
+  ['nasLoginBtn','nasAddBtn','nasReloadBtn','nasSaveBtn','nasApplyBtn','nasBrowserUpBtn','nasBrowserChooseBtn'].forEach(id=>{
     const el = document.getElementById(id);
-    if(el) el.disabled = nasConfigBusy;
+    if(el) el.disabled = nasConfigBusy || (id === 'nasBrowserUpBtn' && !nasBrowserPath);
   });
-  ['nasBaseUrl','nasUsername','nasPassword','nasClearPassword'].forEach(id=>{
+  ['nasHost','nasPort','nasUsername','nasPassword','nasClearPassword'].forEach(id=>{
     const el = document.getElementById(id);
     if(el) el.disabled = nasConfigBusy;
   });
   document.querySelectorAll('#nasSourceList input').forEach(el=>{
     el.disabled = nasConfigBusy;
   });
-  document.querySelectorAll('#nasSourceList button').forEach(el=>{
+  document.querySelectorAll('#nasSourceList button,#nasBrowserList button').forEach(el=>{
     el.disabled = nasConfigBusy || el.dataset.edgeDisabled === '1';
   });
 }
@@ -2644,8 +2854,10 @@ function syncNasConfigFromDom(){
     if(!model) return;
     model.expanded = item.open;
     model.name = item.querySelector('[data-field="name"]').value;
-    model.relative_path = item.querySelector('[data-field="path"]').value;
-    model.list_name = item.querySelector('[data-field="list"]').value;
+    const pathField = item.querySelector('[data-field="path"]');
+    if(pathField) model.relative_path = pathField.value;
+    const listField = item.querySelector('[data-field="list"]');
+    model.list_name = listField ? listField.value : '_FakePod/music-index';
     const active = item.querySelector('[data-field="active"]');
     if(active && active.checked) nasConfigActiveIndex = index;
   });
@@ -2744,8 +2956,7 @@ function renderNasSources(){
     meta.className = 'config-item-meta';
     const updateMeta = ()=>{
       const folder = (model.relative_path || '').trim() || '根目录';
-      const file = (model.list_name || '').trim() || '_FakePod/music-index';
-      meta.textContent = `${folder} / ${file}`;
+      meta.textContent = `${folder} / _FakePod/music-index`;
     };
     updateMeta();
     summary.append(main, meta);
@@ -2768,7 +2979,10 @@ function renderNasSources(){
     const remove = document.createElement('button');
     remove.type = 'button'; remove.className = 'danger'; remove.textContent = '删除';
     remove.onclick = ()=>removeNasSource(index);
-    actions.append(up, down, remove);
+    const browse = document.createElement('button');
+    browse.type = 'button'; browse.className = 'secondary'; browse.textContent = '浏览选择目录';
+    browse.onclick = ()=>browseNasSourceDirectory(index);
+    actions.append(up, down, browse, remove);
     body.appendChild(actions);
 
     const grid = document.createElement('div');
@@ -2780,20 +2994,14 @@ function renderNasSources(){
       summaryName.textContent = name.value.trim() || '未命名曲库';
     });
     grid.appendChild(nasMakeField('曲库名称', name));
-    const listName = nasMakeInput(model.list_name || '_FakePod/music-index', '_FakePod/music-index', 192);
-    listName.dataset.field = 'list';
-    listName.addEventListener('input', ()=>{
-      model.list_name = listName.value;
-      updateMeta();
-    });
-    grid.appendChild(nasMakeField('FakePod V2索引目录', listName));
-    const path = nasMakeInput(model.relative_path, '留空表示音乐根目录本身', 384);
-    path.dataset.field = 'path';
-    path.addEventListener('input', ()=>{
-      model.relative_path = path.value;
-      updateMeta();
-    });
-    grid.appendChild(nasMakeField('相对音乐目录', path, 'nas-path-field'));
+    const indexInfo = document.createElement('div');
+    indexInfo.className = 'muted nas-path-field';
+    indexInfo.textContent = 'FakePod V2 索引目录：_FakePod/music-index（固定，自动读取）';
+    grid.appendChild(indexInfo);
+    const pathInfo = document.createElement('div');
+    pathInfo.className = 'muted nas-path-field';
+    pathInfo.textContent = '已选音乐目录：/' + ((model.relative_path || '').trim() || 'NAS根目录');
+    grid.appendChild(pathInfo);
     body.appendChild(grid);
 
     const activeRow = document.createElement('label');
@@ -2841,14 +3049,38 @@ async function loadNasConfig(silent=true){
       }];
       nasConfigActiveIndex = 0;
     }
-    const base = document.getElementById('nasBaseUrl');
-    if(base) base.value = j.base_url || '';
+    nasWebdavSession = null;
+    const browserPanel = document.getElementById('nasBrowserPanel');
+    if(browserPanel) browserPanel.hidden = true;
+    const loginStatus = document.getElementById('nasLoginStatus');
+    if(loginStatus) loginStatus.textContent = j.configured ? '配置已读取，请先登录WebDAV' : '请填写NAS地址、端口和账号，然后登录';
+    const host = document.getElementById('nasHost');
+    const port = document.getElementById('nasPort');
+    let legacyBasePath = '';
+    if(j.base_url){
+      try{
+        const savedUrl = new URL(j.base_url);
+        if(host) host.value = savedUrl.hostname || '';
+        if(port) port.value = savedUrl.port || '80';
+        legacyBasePath = decodeURIComponent(savedUrl.pathname || '').replace(/^\/+|\/+$/g,'');
+      }catch(e){
+        if(host) host.value = '';
+        if(port && !port.value) port.value = '5005';
+      }
+    }else{
+      if(host) host.value = '';
+      if(port) port.value = '5005';
+    }
+    if(legacyBasePath && nasConfigSources[nasConfigActiveIndex] &&
+       !nasConfigSources[nasConfigActiveIndex].relative_path){
+      nasConfigSources[nasConfigActiveIndex].relative_path = legacyBasePath;
+    }
     const username = document.getElementById('nasUsername');
     if(username) username.value = j.username || '';
     const password = document.getElementById('nasPassword');
     if(password){
       password.value = '';
-      password.placeholder = j.password_set ? '已保存；留空保持不变' : '可选';
+      password.placeholder = j.password_set ? '已保存；留空使用已保存密码' : '输入WebDAV密码';
     }
     const clearPassword = document.getElementById('nasClearPassword');
     if(clearPassword) clearPassword.checked = false;
@@ -2857,7 +3089,7 @@ async function loadNasConfig(silent=true){
     const sourcesPath = document.getElementById('nasSourcesPathText');
     if(sourcesPath) sourcesPath.textContent = j.sources_path || '/System/config/net_music_sources.txt';
     if(message){
-      let baseMessage = 'WebDAV根地址、Basic Auth和FakePod V2索引目录可在此管理；曲库源默认逐条收起。';
+      let baseMessage = '填写NAS地址和端口，登录WebDAV后浏览选择音乐根目录；V2索引目录固定为 _FakePod/music-index。';
       if(j.write_pending) baseMessage = '当前显示的是PSRAM待写NAS配置；下次切歌后写入TF卡。';
       if(j.apply_pending) baseMessage += ' 写入完成后会自动应用。';
       message.textContent = j.warning ? `${baseMessage} 注意：${j.warning}` : baseMessage;
@@ -2874,9 +3106,16 @@ async function loadNasConfig(silent=true){
 async function saveNasConfig(apply){
   if(nasConfigBusy) return;
   syncNasConfigFromDom();
-  const base = document.getElementById('nasBaseUrl');
+  if(!nasWebdavSessionMatchesForm()){
+    alert('请先登录WebDAV，并使用目录浏览选择音乐根目录。');
+    return;
+  }
+  const fields = nasCurrentConnectionFields();
+  const hostForUrl = fields.host.includes(':') &&
+      !(fields.host.startsWith('[') && fields.host.endsWith(']'))
+      ? '[' + fields.host + ']' : fields.host;
   const params = new URLSearchParams();
-  params.set('base_url', (base ? base.value : '').trim());
+  params.set('base_url','http://' + hostForUrl + ':' + fields.port + '/');
   const username = document.getElementById('nasUsername');
   const password = document.getElementById('nasPassword');
   const clearPassword = document.getElementById('nasClearPassword');
@@ -2888,7 +3127,7 @@ async function saveNasConfig(apply){
   nasConfigSources.forEach((source, index)=>{
     params.set(`name_${index}`, (source.name || '').trim());
     params.set(`path_${index}`, (source.relative_path || '').trim());
-    params.set(`list_${index}`, (source.list_name || '_FakePod/music-index').trim());
+    params.set(`list_${index}`, '_FakePod/music-index');
   });
 
   setNasConfigBusy(true);
