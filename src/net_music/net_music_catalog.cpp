@@ -1,4 +1,5 @@
 #include "net_music/net_music_catalog.h"
+#include "ui/ui.h"
 
 #include <HTTPClient.h>
 #include <Preferences.h>
@@ -6,6 +7,7 @@
 #include <WiFi.h>
 #include <ctype.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <esp_heap_caps.h>
 
@@ -60,6 +62,7 @@ struct RemoteCatalogMeta {
   uint32_t index_crc32 = 0;
   uint32_t manifest_size = 0;
   uint32_t manifest_crc32 = 0;
+  uint32_t track_alias_version = 0;
   uint64_t revision = 0;
 };
 
@@ -183,6 +186,7 @@ static uint8_t s_active_source_idx = 0;
 static uint32_t s_source_track_count = 0;
 static uint32_t s_index_crc32 = 0;
 static uint32_t s_manifest_crc32 = 0;
+static uint32_t s_track_alias_version = 0;
 static uint64_t s_revision = 0;
 
 static String trim_copy(const String& value) {
@@ -421,6 +425,7 @@ static void clear_loaded_catalog() {
   s_source_track_count = 0;
   s_index_crc32 = 0;
   s_manifest_crc32 = 0;
+  s_track_alias_version = 0;
   s_revision = 0;
 }
 
@@ -975,6 +980,9 @@ static bool parse_remote_meta(const String& text, RemoteCatalogMeta& meta) {
         else if (key == "index_crc32") (void)parse_u32(value, &meta.index_crc32);
         else if (key == "manifest_size") (void)parse_u32(value, &meta.manifest_size);
         else if (key == "manifest_crc32") (void)parse_u32(value, &meta.manifest_crc32);
+        else if (key == "track_alias_version" || key == "track_map_version") {
+          (void)parse_u32(value, &meta.track_alias_version);
+        }
       }
     }
     if (static_cast<size_t>(end) >= text.length()) break;
@@ -1185,10 +1193,12 @@ static void publish_candidate(CatalogCandidate& candidate) {
 }
 
 static bool sync_and_load_catalog() {
+  ui_update_nas_loading_popup("正在准备 NAS 连接...");
   if (!s_base_loaded && !net_music_catalog_load_base()) return false;
 
   if (!WiFi.isConnected()) {
     if (s_loaded) return true;
+    ui_update_nas_loading_popup("正在读取本地曲库缓存...");
     CatalogCandidate cached;
     if (load_candidate_from_pair(SystemPaths::kNasCatalogIndexV2,
                                  SystemPaths::kNasCatalogManifestV2,
@@ -1208,8 +1218,10 @@ static bool sync_and_load_catalog() {
   }
 
   String meta_text;
+  ui_update_nas_loading_popup("正在连接 NAS，读取曲库版本...");
   if (!http_get_text(meta_url, kMaxCatalogMetaBytes, meta_text)) {
     if (s_loaded) return false;
+    ui_update_nas_loading_popup("正在读取本地曲库缓存...");
     CatalogCandidate cached;
     if (load_candidate_from_pair(SystemPaths::kNasCatalogIndexV2,
                                  SystemPaths::kNasCatalogManifestV2,
@@ -1231,16 +1243,19 @@ static bool sync_and_load_catalog() {
       s_index_crc32 == meta.index_crc32 &&
       s_manifest_crc32 == meta.manifest_crc32 &&
       s_source_track_count == meta.track_count) {
+    s_track_alias_version = meta.track_alias_version;
     s_revision = meta.revision;
     s_error.remove(0);
     return true;
   }
 
+  ui_update_nas_loading_popup("正在检查本地索引缓存...");
   CatalogCandidate candidate;
   if (load_candidate_from_pair(SystemPaths::kNasCatalogIndexV2,
                                SystemPaths::kNasCatalogManifestV2,
                                &meta, candidate)) {
     publish_candidate(candidate);
+    s_track_alias_version = meta.track_alias_version;
     s_error.remove(0);
     LOGI("[NAS V2] 使用本地缓存：曲目=%lu 支持=%lu revision=0x%016llX",
          (unsigned long)s_source_track_count,
@@ -1260,17 +1275,20 @@ static bool sync_and_load_catalog() {
     return false;
   }
 
+  ui_update_nas_loading_popup("正在下载歌曲索引...");
   if (!download_binary_to_file(index_url, index_tmp.c_str(), meta.index_size)) {
     StorageSdLockGuard guard(2500);
     if (guard) (void)sd.remove(manifest_tmp.c_str());
     return false;
   }
+  ui_update_nas_loading_popup("正在下载索引校验清单...");
   if (!download_binary_to_file(manifest_url, manifest_tmp.c_str(), meta.manifest_size)) {
     StorageSdLockGuard guard(2500);
     if (guard) (void)sd.remove(index_tmp.c_str());
     return false;
   }
 
+  ui_update_nas_loading_popup("正在校验索引与歌曲清单...");
   if (!load_candidate_from_pair(index_tmp.c_str(),
                                 manifest_tmp.c_str(),
                                 &meta, candidate)) {
@@ -1282,6 +1300,7 @@ static bool sync_and_load_catalog() {
     return false;
   }
 
+  ui_update_nas_loading_popup("正在保存本地曲库缓存...");
   if (!promote_catalog_pair()) {
     release_candidate(candidate);
     StorageSdLockGuard guard(2500);
@@ -1293,6 +1312,7 @@ static bool sync_and_load_catalog() {
   }
 
   publish_candidate(candidate);
+  s_track_alias_version = meta.track_alias_version;
   s_error.remove(0);
   LOGI("[NAS V2] 已同步 FakePod 曲库：源曲目=%lu 支持MP3/FLAC=%lu index=%luB manifest=%luB revision=0x%016llX",
        (unsigned long)s_source_track_count,
@@ -1423,12 +1443,24 @@ bool net_music_catalog_select_source(uint8_t idx) {
 bool net_music_catalog_load() {
   if (s_loaded) return true;
   s_error.remove(0);
-  return sync_and_load_catalog();
+  ui_show_nas_loading_popup("正在连接 NAS...");
+  const bool ok = sync_and_load_catalog();
+  ui_hide_nas_loading_popup();
+  if (!ok) {
+    ui_show_notice_popup("NAS 曲库加载失败", "请检查网络、WebDAV 权限及曲库文件");
+  }
+  return ok;
 }
 
 bool net_music_catalog_reload() {
   s_error.remove(0);
-  return sync_and_load_catalog();
+  ui_show_nas_loading_popup("正在检查曲库更新...");
+  const bool ok = sync_and_load_catalog();
+  ui_hide_nas_loading_popup();
+  if (!ok) {
+    ui_show_notice_popup("NAS 曲库更新失败", "原有曲库保持不变，请检查 NAS 连接");
+  }
+  return ok;
 }
 
 bool net_music_catalog_is_loaded() {
@@ -1452,10 +1484,62 @@ bool net_music_catalog_get(uint32_t idx, NetMusicItem* out) {
   return out->valid;
 }
 
+
+static uint64_t fakepod_track_short_id(const String& relative_path)
+{
+  uint64_t value = 0xCBF29CE484222325ULL;
+  for (size_t i = 0; i < relative_path.length(); ++i) {
+    value ^= static_cast<uint8_t>(relative_path[i]);
+    value *= 0x100000001B3ULL;
+  }
+  return value;
+}
+
+static bool append_fakepod_short_id_path(String& url,
+                                         const String& relative_path)
+{
+  const int slash = relative_path.lastIndexOf('/');
+  const int dot = relative_path.lastIndexOf('.');
+  if (dot <= slash + 1 || dot < 0) return false;
+
+  const String extension = relative_path.substring(static_cast<size_t>(dot));
+  if (extension.length() < 2U || extension.length() > 8U) return false;
+  for (size_t i = 1U; i < extension.length(); ++i) {
+    const uint8_t ch = static_cast<uint8_t>(extension[i]);
+    const bool alnum = (ch >= 'A' && ch <= 'Z') ||
+                       (ch >= 'a' && ch <= 'z') ||
+                       (ch >= '0' && ch <= '9');
+    if (!alnum) return false;
+  }
+
+  char id[17] = {};
+  snprintf(id, sizeof(id), "%016llX",
+           static_cast<unsigned long long>(fakepod_track_short_id(relative_path)));
+  const String alias_path = String("_FakePod/track/") + id + extension;
+  return append_encoded_path(url, alias_path);
+}
+
 String net_music_catalog_build_url(const NetMusicItem& item) {
   if (!item.valid || !item.encoded_path.length()) return String();
   String url = build_active_source_root_url();
-  if (!url.length() || !append_encoded_path(url, item.encoded_path)) {
+  if (!url.length()) {
+    s_error = "nas_track_url_encode_failed";
+    return String();
+  }
+
+  // FakePod_Custom V2 的 track_alias_version=1 表示 NAS 已生成
+  // _FakePod/track/{FNV1A64}{原扩展名} 静态硬链接；与原始 UTF-8 路径哈希完全一致。
+  if (s_track_alias_version >= 1U &&
+      (item.format == "mp3" || item.format == "flac")) {
+    if (!append_fakepod_short_id_path(url, item.encoded_path)) {
+      s_error = "nas_track_short_id_path_invalid";
+      return String();
+    }
+    return url;
+  }
+
+  // 未提供短 ID 别名的 V2 曲库，继续按原始相对路径访问。
+  if (!append_encoded_path(url, item.encoded_path)) {
     s_error = "nas_track_url_encode_failed";
     return String();
   }

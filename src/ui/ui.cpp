@@ -252,6 +252,7 @@ struct UiNfcOverlayRuntime {
   bool bind_visible = false;
   bool notice_visible = false;
   bool scan_visible = false;
+  bool nas_loading_visible = false;
   bool any_visible = false;
   bool any_dirty = false;
 };
@@ -262,13 +263,16 @@ static UiNfcOverlayRuntime ui_nfc_overlay_runtime_get()
   state.bind_visible = ui_nfc_bind_target_popup_is_visible();
   state.notice_visible = ui_nfc_notice_popup_is_visible();
   state.scan_visible = ui_nfc_scan_popup_is_visible();
-  state.any_visible = state.bind_visible || state.notice_visible || state.scan_visible;
+  state.nas_loading_visible = ui_nas_loading_popup_is_visible();
+  state.any_visible = state.bind_visible || state.notice_visible ||
+                      state.scan_visible || state.nas_loading_visible;
 
   // 不能使用逻辑或直接串联 consume；逻辑或会短路，导致后续弹窗的 dirty 标志未被消费。
   const bool bind_dirty = ui_nfc_bind_target_popup_consume_dirty();
   const bool notice_dirty = ui_nfc_notice_popup_consume_dirty();
   const bool scan_dirty = ui_nfc_scan_popup_consume_dirty();
-  state.any_dirty = bind_dirty || notice_dirty || scan_dirty;
+  const bool nas_loading_dirty = ui_nas_loading_popup_consume_dirty();
+  state.any_dirty = bind_dirty || notice_dirty || scan_dirty || nas_loading_dirty;
   return state;
 }
 
@@ -277,6 +281,7 @@ static void ui_draw_nfc_overlays_on_tft()
   ui_draw_nfc_bind_target_popup_on_tft_if_visible();
   ui_draw_nfc_notice_popup_on_tft_if_visible();
   ui_draw_nfc_scan_popup_on_tft_if_visible();
+  ui_draw_nas_loading_popup_on_tft_if_visible();
 }
 
 static void ui_task_entry(void*)

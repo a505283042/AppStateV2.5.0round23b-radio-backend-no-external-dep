@@ -919,6 +919,133 @@ static void draw_nfc_notice_popup_overlay(LGFX_Sprite* dst)
   draw_nfc_notice_popup_canvas(dst);
 }
 
+
+static bool s_nas_loading_popup_visible = false;
+static bool s_nas_loading_popup_dirty = false;
+static String s_nas_loading_popup_detail;
+
+struct NasLoadingPopupSnapshot {
+  bool visible = false;
+  String detail;
+};
+
+static NasLoadingPopupSnapshot nas_loading_popup_snapshot()
+{
+  NasLoadingPopupSnapshot snapshot{};
+  ui_lock();
+  snapshot.visible = s_nas_loading_popup_visible;
+  if (snapshot.visible) snapshot.detail = s_nas_loading_popup_detail;
+  ui_unlock();
+  return snapshot;
+}
+
+bool ui_nas_loading_popup_is_visible()
+{
+  return nas_loading_popup_snapshot().visible;
+}
+
+bool ui_nas_loading_popup_consume_dirty()
+{
+  ui_lock();
+  const bool dirty = s_nas_loading_popup_dirty;
+  s_nas_loading_popup_dirty = false;
+  ui_unlock();
+  return dirty;
+}
+
+template <typename CanvasT>
+static void draw_nas_loading_popup_canvas(CanvasT* dst)
+{
+  if (!dst) return;
+  const NasLoadingPopupSnapshot popup = nas_loading_popup_snapshot();
+  if (!popup.visible) return;
+
+  static constexpr int BOX_W = 210;
+  static constexpr int BOX_H = 86;
+  static constexpr int BOX_X = (240 - BOX_W) / 2;
+  static constexpr int BOX_Y = (240 - BOX_H) / 2;
+  static constexpr int TEXT_W = BOX_W - 22;
+
+  dst->fillRoundRect(BOX_X, BOX_Y, BOX_W, BOX_H, 14, TFT_BLACK);
+  dst->drawRoundRect(BOX_X, BOX_Y, BOX_W, BOX_H, 14, TFT_ORANGE);
+
+  dst->setFont(&g_font_cjk);
+  dst->setTextSize(1);
+  dst->setTextWrap(false);
+  dst->setTextDatum(middle_center);
+
+  dst->setTextColor(TFT_ORANGE, TFT_BLACK);
+  dst->drawString("正在加载 NAS 曲库",
+                  BOX_X + BOX_W / 2,
+                  BOX_Y + 19);
+
+  dst->setTextColor(TFT_WHITE, TFT_BLACK);
+  dst->drawString(nfc_popup_fit_text_px(dst, popup.detail, TEXT_W),
+                  BOX_X + BOX_W / 2,
+                  BOX_Y + 45);
+
+  // 简洁的等待指示，不使用阻塞动画或额外定时器。
+  const int spinner_x = BOX_X + BOX_W / 2;
+  const int spinner_y = BOX_Y + 67;
+  dst->drawCircle(spinner_x, spinner_y, 5, TFT_DARKGREY);
+  dst->fillCircle(spinner_x + 3, spinner_y - 3, 2, TFT_ORANGE);
+  dst->setTextColor(TFT_WHITE, TFT_BLACK);
+  dst->drawString("请稍候，不要退出",
+                  BOX_X + BOX_W / 2,
+                  BOX_Y + 78);
+
+  dst->setTextDatum(top_left);
+}
+
+void ui_show_nas_loading_popup(const char* detail)
+{
+  String next = detail ? String(detail) : String("");
+  next.trim();
+  if (next.isEmpty()) next = "正在连接 NAS...";
+
+  ui_lock();
+  s_nas_loading_popup_detail = next;
+  s_nas_loading_popup_visible = true;
+  s_nas_loading_popup_dirty = true;
+  ui_unlock();
+  ui_request_refresh();
+}
+
+void ui_update_nas_loading_popup(const char* detail)
+{
+  String next = detail ? String(detail) : String("");
+  next.trim();
+  if (next.isEmpty()) return;
+
+  ui_lock();
+  if (s_nas_loading_popup_visible && s_nas_loading_popup_detail != next) {
+    s_nas_loading_popup_detail = next;
+    s_nas_loading_popup_dirty = true;
+  }
+  ui_unlock();
+  ui_request_refresh();
+}
+
+void ui_hide_nas_loading_popup()
+{
+  ui_lock();
+  const bool was_visible = s_nas_loading_popup_visible;
+  s_nas_loading_popup_visible = false;
+  s_nas_loading_popup_dirty = was_visible;
+  ui_unlock();
+  if (was_visible) ui_request_refresh();
+}
+
+void ui_draw_nas_loading_popup_on_tft_if_visible()
+{
+  draw_nas_loading_popup_canvas(&tft);
+}
+
+static void draw_nas_loading_popup_overlay(LGFX_Sprite* dst)
+{
+  draw_nas_loading_popup_canvas(dst);
+}
+
 static bool nfc_scan_popup_update_active_locked(uint32_t now)
 {
   if (!s_nfc_scan_popup_visible) {
@@ -1414,6 +1541,7 @@ void cover_rotate_draw(float angle_deg)
   draw_nfc_bind_target_popup_overlay(dst);
   draw_nfc_notice_popup_overlay(dst);
   draw_nfc_scan_popup_overlay(dst);
+  draw_nas_loading_popup_overlay(dst);
 
   // 将后帧推送到屏幕 (0, 0) 位置
   const uint32_t prof_push_t0 = UI_PROF_T0();
@@ -2860,6 +2988,7 @@ void cover_panel_draw(float angle_deg)
   draw_nfc_bind_target_popup_overlay(dst);
   draw_nfc_notice_popup_overlay(dst);
   draw_nfc_scan_popup_overlay(dst);
+  draw_nas_loading_popup_overlay(dst);
 
   prof_step_t0 = UI_PROF_T0();
   dst->pushSprite(0, 0);
@@ -3078,6 +3207,7 @@ void cover_info_draw()
   draw_nfc_bind_target_popup_overlay(dst);
   draw_nfc_notice_popup_overlay(dst);
   draw_nfc_scan_popup_overlay(dst);
+  draw_nas_loading_popup_overlay(dst);
 
   // 8) 推屏
   dst->pushSprite(0, 0);
@@ -3115,7 +3245,8 @@ bool ui_draw_cover_for_track(const TrackInfo& t, bool force_redraw)
   const bool nfc_overlay_visible =
       ui_nfc_bind_target_popup_is_visible() ||
       ui_nfc_notice_popup_is_visible() ||
-      ui_nfc_scan_popup_is_visible();
+      ui_nfc_scan_popup_is_visible() ||
+      ui_nas_loading_popup_is_visible();
   if (nfc_overlay_visible) {
     const ui_player_view_t view = ui_get_view();
     if (view == UI_VIEW_COVER_PANEL) {

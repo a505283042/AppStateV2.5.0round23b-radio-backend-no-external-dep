@@ -1673,7 +1673,7 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
               <button id="nasSaveBtn" onclick="saveNasConfig(false)">保存配置</button>
               <button class="warn" id="nasApplyBtn" onclick="saveNasConfig(true)">保存并应用</button>
             </div>
-            <div class="muted" id="nasConfigMessage" style="margin-top:10px">先登录 WebDAV，再通过目录浏览选择音乐根目录。曲库索引目录固定为所选音乐目录下的 _FakePod/music-index，直接读取 FakePod_Custom 生成的 V2 曲库。当前固件使用 HTTP Basic Auth，请仅在可信局域网内连接。</div>
+            <div class="muted" id="nasConfigMessage" style="margin-top:10px">先登录 WebDAV，再通过目录浏览选择音乐根目录。曲库索引目录固定为所选音乐目录下的 _FakePod/music-index，直接读取 FakePod_Custom 生成的 V2 曲库。音频优先使用 _FakePod/track 短 ID 硬链接，请确保 NAS 已执行 FakePod_Custom 生成的 fakepod_make_static_track_links.sh。当前固件使用 HTTP Basic Auth，请仅在可信局域网内连接。</div>
           </div>
         </details>
 

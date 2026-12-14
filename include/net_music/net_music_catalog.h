@@ -8,7 +8,8 @@
  * @brief NAS/HTTP 网络歌曲条目。
  *
  * encoded_path 保存 FakePod V2 索引中的原始 UTF-8 相对路径（不含音乐根 URL）。
- * 播放时按 WebDAV 音乐根地址生成 URL，并对路径逐字节进行百分号编码。
+ * 曲库声明 track_alias_version>=1 时，播放 URL 使用 FakePod_Custom 的 FNV1A64 短 ID 硬链接；
+ * 未声明短 ID 别名时，回退到原始相对路径并进行逐字节百分号编码。
  */
 struct NetMusicItem {
   String title;
@@ -100,7 +101,7 @@ uint32_t net_music_catalog_count();
 /** 按全局 index 读取某一首歌，内部通过 offset seek，不全量加载列表。 */
 bool net_music_catalog_get(uint32_t idx, NetMusicItem* out);
 
-/** 音乐根 URL + V2 原始 UTF-8 相对路径；包括百分号在内的保留字符均会正确编码。 */
+/** 构建播放 URL：优先使用 FakePod_Custom V2 短 ID 别名，否则使用原始 UTF-8 相对路径。 */
 String net_music_catalog_build_url(const NetMusicItem& item);
 
 /** 当前选中曲库源的 WebDAV 音乐根 URL，末尾始终带 /。 */

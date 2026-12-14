@@ -150,6 +150,11 @@ bool ui_nfc_notice_popup_is_visible();
 bool ui_nfc_notice_popup_consume_dirty();
 void ui_draw_nfc_notice_popup_on_tft_if_visible();
 
+/* NAS 曲库加载弹窗：持续显示，直到索引加载流程显式结束。 */
+bool ui_nas_loading_popup_is_visible();
+bool ui_nas_loading_popup_consume_dirty();
+void ui_draw_nas_loading_popup_on_tft_if_visible();
+
 /* NFC 刷卡结果弹窗：播放器无封面/未开播占位页也需要能绘制。 */
 bool ui_nfc_scan_popup_is_visible();
 bool ui_nfc_scan_popup_consume_dirty();

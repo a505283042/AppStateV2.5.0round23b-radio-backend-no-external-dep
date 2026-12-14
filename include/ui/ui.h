@@ -153,6 +153,10 @@ void ui_show_nfc_bind_target_popup(uint8_t selected);
 void ui_hide_nfc_bind_target_popup();
 // 播放器通用短时提示，不离开当前播放器页面。
 void ui_show_notice_popup(const char* title, const char* detail);
+// NAS 曲库首次加载/更新时显示持续等待弹窗；detail 用于更新当前阶段。
+void ui_show_nas_loading_popup(const char* detail);
+void ui_update_nas_loading_popup(const char* detail);
+void ui_hide_nas_loading_popup();
 // NFC 操作提示：兼容旧调用，内部复用通用短时提示。
 void ui_show_nfc_notice_popup(const char* title, const char* detail);
 // 刷 NFC 卡时显示识别结果弹窗。bound=false 时 bind_type 可传 "未绑定"。
