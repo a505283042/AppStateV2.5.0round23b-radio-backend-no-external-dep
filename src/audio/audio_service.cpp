@@ -74,6 +74,8 @@ struct AudioRequest {
   char path[AUDIO_CMD_PATH_MAX];       // 常规路径内联缓冲
   char cover_path[AUDIO_CMD_PATH_MAX]; // fallback cover file path
   char* extended_path = nullptr;        // 超长 NAS URL / UTF-8 路径，按需动态分配
+  char stream_username[64] = {0};
+  char stream_password[96] = {0};
 
   CoverSource cover_source = COVER_NONE;
   uint32_t cover_offset = 0;
@@ -910,6 +912,9 @@ static void audio_task_entry(void*){
         const bool is_network_mp3 = cmd.type == CMD_PLAY_STREAM_MP3;
         const bool is_network_flac = cmd.type == CMD_PLAY_STREAM_FLAC;
         if (is_network_mp3 || is_network_flac) {
+          // 认证与 URL 一起通过请求队列交给 AudioTask，探测、Range seek、重连复用同一凭据。
+          audio_mp3_audiotools_source_set_auth(cmd.stream_username, cmd.stream_password);
+          audio_http_range_source_set_auth(cmd.stream_username, cmd.stream_password);
           s_task_network_codec = is_network_flac
               ? AudioNetworkCodecKind::Flac
               : AudioNetworkCodecKind::Mp3;
@@ -1456,7 +1461,9 @@ static bool audio_service_queue_stream_request(const char* url,
                                                uint32_t start_offset,
                                                bool probe_audio_offset,
                                                bool wait,
-                                               uint32_t* out_request_id)
+                                               uint32_t* out_request_id,
+                                               const char* username = nullptr,
+                                               const char* password = nullptr)
 {
   if (out_request_id) *out_request_id = 0;
   if (!url || !*url) return false;
@@ -1470,6 +1477,14 @@ static bool audio_service_queue_stream_request(const char* url,
   request->network_operation_id = operation_id;
   request->stream_start_offset = start_offset;
   request->stream_probe_audio_offset = probe_audio_offset;
+  if ((username && strlen(username) >= sizeof(request->stream_username)) ||
+      (password && strlen(password) >= sizeof(request->stream_password))) {
+    audio_request_release(request);
+    LOGW("[音频] WebDAV 凭据长度超限，拒绝网络播放请求");
+    return false;
+  }
+  if (username) snprintf(request->stream_username, sizeof(request->stream_username), "%s", username);
+  if (password) snprintf(request->stream_password, sizeof(request->stream_password), "%s", password);
   if (!audio_request_set_path(request, url)) {
     if (audio_mp3_audiotools_source_operation_is_current(operation_id)) {
       audio_mp3_audiotools_source_cancel_operation();
@@ -1518,6 +1533,24 @@ bool audio_service_play_stream_flac_async(const char* url, uint32_t* out_request
                                             false,
                                             false,
                                             out_request_id);
+}
+
+bool audio_service_play_stream_mp3_auto_offset_auth_async(const char* url,
+                                                          const char* username,
+                                                          const char* password,
+                                                          uint32_t* out_request_id)
+{
+  return audio_service_queue_stream_request(url, CMD_PLAY_STREAM_MP3, 0, true, false,
+                                            out_request_id, username, password);
+}
+
+bool audio_service_play_stream_flac_auth_async(const char* url,
+                                               const char* username,
+                                               const char* password,
+                                               uint32_t* out_request_id)
+{
+  return audio_service_queue_stream_request(url, CMD_PLAY_STREAM_FLAC, 0, false, false,
+                                            out_request_id, username, password);
 }
 
 bool audio_service_stop(bool wait)

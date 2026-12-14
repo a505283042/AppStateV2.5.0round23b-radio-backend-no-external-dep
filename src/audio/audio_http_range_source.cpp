@@ -23,6 +23,9 @@ namespace {
 
 static WiFiClient s_client;
 static String s_url;
+static String s_auth_username;
+static String s_auth_password;
+static String s_auth_origin;
 static uint32_t s_operation_id = 0;
 static uint32_t s_logical_pos = 0;
 static uint32_t s_network_pos = 0;
@@ -691,6 +694,45 @@ static bool content_type_supported(String content_type)
          content_type == "application/octet-stream";
 }
 
+
+static bool build_basic_auth_header(const ParsedUrl& parsed, char* out, size_t out_size)
+{
+  if (!out || out_size == 0 || !s_auth_username.length()) return false;
+
+  String origin = parsed.host;
+  origin += ':';
+  origin += String(parsed.port);
+  if (!s_auth_origin.length()) s_auth_origin = origin;
+  if (origin != s_auth_origin) return false;  // 不向跨主机重定向目标泄露凭据。
+
+  char raw[160];
+  const size_t user_len = s_auth_username.length();
+  const size_t pass_len = s_auth_password.length();
+  if (user_len + 1U + pass_len >= sizeof(raw)) return false;
+  memcpy(raw, s_auth_username.c_str(), user_len);
+  raw[user_len] = ':';
+  if (pass_len) memcpy(raw + user_len + 1U, s_auth_password.c_str(), pass_len);
+  const size_t raw_len = user_len + 1U + pass_len;
+
+  static constexpr char alphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  char encoded[224];
+  size_t encoded_len = 0;
+  for (size_t i = 0; i < raw_len; i += 3U) {
+    const uint32_t a = static_cast<uint8_t>(raw[i]);
+    const uint32_t b = i + 1U < raw_len ? static_cast<uint8_t>(raw[i + 1U]) : 0U;
+    const uint32_t c = i + 2U < raw_len ? static_cast<uint8_t>(raw[i + 2U]) : 0U;
+    const uint32_t triple = (a << 16U) | (b << 8U) | c;
+    encoded[encoded_len++] = alphabet[(triple >> 18U) & 0x3FU];
+    encoded[encoded_len++] = alphabet[(triple >> 12U) & 0x3FU];
+    encoded[encoded_len++] = i + 1U < raw_len ? alphabet[(triple >> 6U) & 0x3FU] : '=';
+    encoded[encoded_len++] = i + 2U < raw_len ? alphabet[triple & 0x3FU] : '=';
+  }
+  encoded[encoded_len] = '\0';
+  const int written = snprintf(out, out_size, "Authorization: Basic %s\r\n", encoded);
+  return written > 0 && static_cast<size_t>(written) < out_size;
+}
+
 static bool connect_once(const char* url,
                          uint32_t start_offset,
                          String& redirect_url,
@@ -743,7 +785,12 @@ static bool connect_once(const char* url,
     s_client.print(":");
     s_client.print(parsed.port);
   }
-  s_client.print("\r\nUser-Agent: ESP32S3-Player/1.0\r\n");
+  s_client.print("\r\n");
+  char auth_header[256] = {};
+  if (build_basic_auth_header(parsed, auth_header, sizeof(auth_header))) {
+    s_client.print(auth_header);
+  }
+  s_client.print("User-Agent: ESP32S3-Player/1.0\r\n");
   s_client.print("Accept: audio/flac, audio/x-flac, application/octet-stream\r\n");
   s_client.print("Accept-Encoding: identity\r\n");
   s_client.print("Range: bytes=");
@@ -1311,6 +1358,13 @@ static bool start_prefetch_task()
 }
 
 }  // namespace
+
+void audio_http_range_source_set_auth(const char* username, const char* password)
+{
+  s_auth_username = username ? username : "";
+  s_auth_password = password ? password : "";
+  s_auth_origin.remove(0);
+}
 
 bool audio_http_range_source_open(const char* url, uint32_t operation_id)
 {

@@ -1631,7 +1631,10 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
           <div class="setting-body">
             <div class="row"><label>根地址文件</label><div class="status-value" id="nasBasePathText">/System/config/net_music_base.txt</div></div>
             <div class="row"><label>曲库源文件</label><div class="status-value" id="nasSourcesPathText">/System/config/net_music_sources.txt</div></div>
-            <div class="row"><label for="nasBaseUrl">NAS HTTP 根地址</label><input id="nasBaseUrl" type="text" maxlength="768" autocomplete="off" placeholder="http://192.168.1.105:8080/music/"></div>
+            <div class="row"><label for="nasBaseUrl">WebDAV 音乐根 URL</label><input id="nasBaseUrl" type="text" maxlength="768" autocomplete="off" placeholder="http://192.168.1.105:5005/Music/"></div>
+            <div class="row"><label for="nasUsername">WebDAV 用户名</label><input id="nasUsername" type="text" maxlength="63" autocomplete="username" placeholder="可选"></div>
+            <div class="row"><label for="nasPassword">WebDAV 密码</label><input id="nasPassword" type="password" maxlength="95" autocomplete="new-password" placeholder="留空保持已保存密码"></div>
+            <div class="row"><label for="nasClearPassword">密码管理</label><label><input id="nasClearPassword" type="checkbox"> 清除已保存密码</label></div>
             <div class="config-list-heading"><span>NAS 曲库源</span><span class="config-list-count" id="nasSourceCount">0 个</span></div>
             <div id="nasSourceList" class="nas-list"></div>
             <div class="actions">
@@ -1643,7 +1646,7 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
               <button id="nasSaveBtn" onclick="saveNasConfig(false)">保存配置</button>
               <button class="warn" id="nasApplyBtn" onclick="saveNasConfig(true)">保存并应用</button>
             </div>
-            <div class="muted" id="nasConfigMessage" style="margin-top:10px">根地址和曲库源先暂存PSRAM；本地播放时在下次切歌安全窗口写入TF卡。保存并应用会停止正在播放的NAS歌曲，但不会自动下载完整列表。</div>
+            <div class="muted" id="nasConfigMessage" style="margin-top:10px">使用 FakePod_Custom 生成 FakePod V2 曲库：music_index_v2.bin、music_manifest_v2.bin、fakepod_catalog.meta，放在音乐目录下的 _FakePod/music-index。设备按 WebDAV GET 同步索引，播放时按原始相对路径读取音频。仅支持 HTTP Basic Auth；密码留空保持原值。</div>
           </div>
         </details>
 
@@ -2604,8 +2607,10 @@ function setNasConfigBusy(busy){
     const el = document.getElementById(id);
     if(el) el.disabled = nasConfigBusy;
   });
-  const base = document.getElementById('nasBaseUrl');
-  if(base) base.disabled = nasConfigBusy;
+  ['nasBaseUrl','nasUsername','nasPassword','nasClearPassword'].forEach(id=>{
+    const el = document.getElementById(id);
+    if(el) el.disabled = nasConfigBusy;
+  });
   document.querySelectorAll('#nasSourceList input').forEach(el=>{
     el.disabled = nasConfigBusy;
   });
@@ -2681,7 +2686,7 @@ function addNasSource(){
     return;
   }
   nasConfigSources.push({
-    name:'',relative_path:'',list_name:'net_music.txt',expanded:true
+    name:'',relative_path:'',list_name:'_FakePod/music-index',expanded:true
   });
   renderNasSources();
   const rows = document.querySelectorAll('#nasSourceList .nas-item');
@@ -2739,7 +2744,7 @@ function renderNasSources(){
     meta.className = 'config-item-meta';
     const updateMeta = ()=>{
       const folder = (model.relative_path || '').trim() || '根目录';
-      const file = (model.list_name || '').trim() || 'net_music.txt';
+      const file = (model.list_name || '').trim() || '_FakePod/music-index';
       meta.textContent = `${folder} / ${file}`;
     };
     updateMeta();
@@ -2775,20 +2780,20 @@ function renderNasSources(){
       summaryName.textContent = name.value.trim() || '未命名曲库';
     });
     grid.appendChild(nasMakeField('曲库名称', name));
-    const listName = nasMakeInput(model.list_name || 'net_music.txt', 'net_music.txt', 192);
+    const listName = nasMakeInput(model.list_name || '_FakePod/music-index', '_FakePod/music-index', 192);
     listName.dataset.field = 'list';
     listName.addEventListener('input', ()=>{
       model.list_name = listName.value;
       updateMeta();
     });
-    grid.appendChild(nasMakeField('列表文件名', listName));
-    const path = nasMakeInput(model.relative_path, '留空表示NAS根目录', 384);
+    grid.appendChild(nasMakeField('FakePod V2索引目录', listName));
+    const path = nasMakeInput(model.relative_path, '留空表示音乐根目录本身', 384);
     path.dataset.field = 'path';
     path.addEventListener('input', ()=>{
       model.relative_path = path.value;
       updateMeta();
     });
-    grid.appendChild(nasMakeField('相对目录', path, 'nas-path-field'));
+    grid.appendChild(nasMakeField('相对音乐目录', path, 'nas-path-field'));
     body.appendChild(grid);
 
     const activeRow = document.createElement('label');
@@ -2827,23 +2832,32 @@ async function loadNasConfig(silent=true){
     nasConfigSources = (j.sources || []).map(source=>({
       name:source.name || '',
       relative_path:source.relative_path || '',
-      list_name:source.list_name || 'net_music.txt',
+      list_name:source.list_name || '_FakePod/music-index',
       expanded:false
     }));
     if(!nasConfigSources.length){
       nasConfigSources = [{
-        name:'NAS音乐',relative_path:'',list_name:'net_music.txt',expanded:false
+        name:'NAS音乐',relative_path:'',list_name:'_FakePod/music-index',expanded:false
       }];
       nasConfigActiveIndex = 0;
     }
     const base = document.getElementById('nasBaseUrl');
     if(base) base.value = j.base_url || '';
+    const username = document.getElementById('nasUsername');
+    if(username) username.value = j.username || '';
+    const password = document.getElementById('nasPassword');
+    if(password){
+      password.value = '';
+      password.placeholder = j.password_set ? '已保存；留空保持不变' : '可选';
+    }
+    const clearPassword = document.getElementById('nasClearPassword');
+    if(clearPassword) clearPassword.checked = false;
     const basePath = document.getElementById('nasBasePathText');
     if(basePath) basePath.textContent = j.base_path || '/System/config/net_music_base.txt';
     const sourcesPath = document.getElementById('nasSourcesPathText');
     if(sourcesPath) sourcesPath.textContent = j.sources_path || '/System/config/net_music_sources.txt';
     if(message){
-      let baseMessage = '根地址和曲库源可在此管理；已有曲库源默认逐条收起。';
+      let baseMessage = 'WebDAV根地址、Basic Auth和FakePod V2索引目录可在此管理；曲库源默认逐条收起。';
       if(j.write_pending) baseMessage = '当前显示的是PSRAM待写NAS配置；下次切歌后写入TF卡。';
       if(j.apply_pending) baseMessage += ' 写入完成后会自动应用。';
       message.textContent = j.warning ? `${baseMessage} 注意：${j.warning}` : baseMessage;
@@ -2863,12 +2877,18 @@ async function saveNasConfig(apply){
   const base = document.getElementById('nasBaseUrl');
   const params = new URLSearchParams();
   params.set('base_url', (base ? base.value : '').trim());
+  const username = document.getElementById('nasUsername');
+  const password = document.getElementById('nasPassword');
+  const clearPassword = document.getElementById('nasClearPassword');
+  params.set('username', username ? username.value : '');
+  params.set('password', password ? password.value : '');
+  params.set('clear_password', clearPassword && clearPassword.checked ? '1' : '0');
   params.set('count', String(nasConfigSources.length));
   params.set('active_index', String(nasConfigActiveIndex));
   nasConfigSources.forEach((source, index)=>{
     params.set(`name_${index}`, (source.name || '').trim());
     params.set(`path_${index}`, (source.relative_path || '').trim());
-    params.set(`list_${index}`, (source.list_name || 'net_music.txt').trim());
+    params.set(`list_${index}`, (source.list_name || '_FakePod/music-index').trim());
   });
 
   setNasConfigBusy(true);

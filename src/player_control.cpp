@@ -1582,10 +1582,18 @@ static bool control_play_net_track_index_impl(int idx, bool reset_shuffle)
     }
     ui_request_refresh_now();
 
+    const String nas_username = net_music_catalog_username();
+    const String nas_password = net_music_catalog_password();
     uint32_t request_id = 0;
     const bool queued = item.format == "flac"
-        ? audio_service_play_stream_flac_async(url.c_str(), &request_id)
-        : audio_service_play_stream_mp3_auto_offset_async(url.c_str(), &request_id);
+        ? audio_service_play_stream_flac_auth_async(url.c_str(),
+                                                    nas_username.c_str(),
+                                                    nas_password.c_str(),
+                                                    &request_id)
+        : audio_service_play_stream_mp3_auto_offset_auth_async(url.c_str(),
+                                                               nas_username.c_str(),
+                                                               nas_password.c_str(),
+                                                               &request_id);
     if (!queued || request_id == 0) {
         player_source_set_net_track_status(false, String("error"), String("queue_failed"));
         LOGW("[网络歌曲] 起播请求入队失败：索引=%d 标题=%s URL=%s",

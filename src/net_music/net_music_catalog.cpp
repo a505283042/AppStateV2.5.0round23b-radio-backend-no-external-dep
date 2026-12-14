@@ -4,209 +4,345 @@
 #include <Preferences.h>
 #include <SdFat.h>
 #include <WiFi.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
 #include <esp_heap_caps.h>
 
+#include "storage/storage.h"
 #include "storage/storage_io.h"
 #include "storage/system_paths.h"
 #include "utils/log.h"
-#include "utils/text_normalize.h"
 
 extern SdFat sd;
 
 namespace {
 
-uint32_t* s_offsets = nullptr;
-uint32_t s_offsets_count = 0;
-uint32_t s_offsets_cap = 0;
-bool s_loaded = false;
-bool s_base_loaded = false;
-String s_error;
-String s_base_url;
+static constexpr uint8_t kMaxNetMusicSources = 8;
+static constexpr uint32_t kMaxCatalogTracks = 100000U;
+static constexpr uint32_t kMaxCatalogIndexBytes = 64U * 1024U * 1024U;
+static constexpr uint32_t kMaxCatalogStringPoolBytes = 32U * 1024U * 1024U;
+static constexpr uint32_t kMaxCatalogMetaBytes = 4096U;
+static constexpr uint32_t kHttpTimeoutMs = 12000U;
+static constexpr uint32_t kHttpIdleTimeoutMs = 15000U;
+static constexpr size_t kHttpChunkBytes = 4096U;
+static constexpr const char* kDefaultCatalogDirectory = "_FakePod/music-index";
+static constexpr const char* kCatalogMetaName = "fakepod_catalog.meta";
+static constexpr const char* kCatalogIndexName = "music_index_v2.bin";
+static constexpr const char* kCatalogManifestName = "music_manifest_v2.bin";
+static constexpr const char* kNetMusicPrefsNs = "netmusic";
+static constexpr const char* kNetMusicSourcePrefKey = "source";
 
-constexpr uint8_t kMaxNetMusicSources = 8;
-NetMusicSourceInfo s_sources[kMaxNetMusicSources];
-uint8_t s_source_count = 0;
-uint8_t s_active_source_idx = 0;
+struct NetMusicTrackRow {
+  uint32_t path_off = 0;
+  uint32_t title_off = 0;
+  uint32_t artist_off = UINT32_MAX;
+  uint32_t album_off = UINT32_MAX;
+  uint32_t duration_ms = 0;
+  uint8_t format = 0;
+};
 
-// NAS 歌曲列表只放内存，不写入 TF。
-// s_offsets 记录每一行在 s_list_buf 里的起始位置，强制放到 PSRAM，降低 WiFi 开启后的内部 RAM 压力。
-char* s_list_buf = nullptr;
-uint32_t s_list_len = 0;
-uint32_t s_list_cap = 0;
+struct CatalogCandidate {
+  char* pool = nullptr;
+  uint32_t pool_size = 0;
+  NetMusicTrackRow* tracks = nullptr;
+  uint32_t track_count = 0;
+  uint32_t source_track_count = 0;
+  uint32_t index_crc32 = 0;
+  uint32_t manifest_crc32 = 0;
+  uint64_t revision = 0;
+};
 
-constexpr const char* kNetMusicListName = "net_music.txt";
-constexpr const char* kNetMusicMemoryPath = "memory:http/net_music.txt";
-constexpr const char* kNetMusicBasePath = SystemPaths::kNetMusicBase;
-constexpr const char* kNetMusicSourcesPath = SystemPaths::kNetMusicSources;
-constexpr const char* kNetMusicPrefsNs = "netmusic";
-constexpr const char* kNetMusicSourcePrefKey = "source";
-constexpr uint32_t kMaxNetMusicLineLen = 768;
-constexpr uint32_t kNetMusicMaxItems = UINT16_MAX;
-constexpr uint32_t kHttpChunkSize = 256;
-constexpr uint32_t kHttpIdleTimeoutMs = 8000;
+struct RemoteCatalogMeta {
+  uint32_t catalog_version = 0;
+  uint32_t track_count = 0;
+  uint32_t index_size = 0;
+  uint32_t index_crc32 = 0;
+  uint32_t manifest_size = 0;
+  uint32_t manifest_crc32 = 0;
+  uint64_t revision = 0;
+};
 
-static String trim_copy(const String& in) {
-  String s = in;
-  s.trim();
-  return s;
+#pragma pack(push, 1)
+struct CatalogFileHeaderV2 {
+  char magic[8];
+  uint16_t version;
+  uint16_t header_size;
+  uint16_t section_entry_size;
+  uint16_t section_count;
+  uint32_t file_size;
+  uint32_t payload_crc32;
+  uint32_t signature_mode;
+  uint32_t track_count;
+  uint32_t artist_count;
+  uint32_t album_count;
+  uint32_t track_artist_ref_count;
+  uint32_t lyrics_ref_count;
+  uint32_t artwork_ref_count;
+};
+
+struct CatalogSectionV2 {
+  uint32_t type;
+  uint32_t offset;
+  uint32_t size;
+  uint32_t count;
+  uint16_t row_size;
+  uint16_t flags;
+  uint32_t crc32;
+};
+
+struct AlbumDiskRowV2 {
+  uint32_t title_off;
+  uint32_t display_artist_off;
+  uint32_t album_artist_id;
+  uint32_t artwork_track_id;
+  uint32_t flags;
+  uint16_t release_year;
+  uint16_t original_year;
+};
+
+struct TrackDiskRowV2 {
+  uint32_t path_off;
+  uint32_t title_off;
+  uint32_t display_artist_off;
+  uint32_t artist_ref_start;
+  uint16_t artist_ref_count;
+  uint16_t reserved0;
+  uint32_t lyrics_ref_start;
+  uint16_t lyrics_ref_count;
+  uint16_t reserved1;
+  uint32_t album_id;
+  uint32_t artwork_ref_id;
+  uint32_t metadata_flags;
+  uint16_t track_number;
+  uint16_t track_total;
+  uint16_t disc_number;
+  uint16_t disc_total;
+  uint16_t release_year;
+  uint16_t original_year;
+  uint8_t format;
+  uint8_t channels;
+  uint8_t bits_per_sample;
+  uint8_t reserved2;
+  uint32_t technical_flags;
+  uint64_t file_size_bytes;
+  uint32_t sample_rate_hz;
+  uint32_t bitrate_kbps;
+  uint32_t duration_ms;
+  uint64_t total_frames;
+  uint64_t audio_data_offset;
+  uint64_t metadata_end_offset;
+  uint64_t artwork_offset;
+  uint32_t artwork_size;
+  uint32_t max_frame_size;
+  uint16_t max_block_size;
+  uint16_t samples_per_frame;
+};
+
+struct ManifestFileHeaderV2 {
+  char magic[8];
+  uint16_t version;
+  uint16_t header_size;
+  uint16_t record_size;
+  uint16_t reserved0;
+  uint32_t record_count;
+  uint32_t index_payload_crc32;
+  uint32_t payload_crc32;
+  uint32_t signature_mode;
+};
+
+struct ManifestDiskRowV2 {
+  uint32_t track_index;
+  uint8_t format;
+  uint8_t reserved[3];
+  uint64_t file_size_bytes;
+  int64_t modified_time;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(CatalogFileHeaderV2) == 52, "FakePod V2 catalog header layout mismatch");
+static_assert(sizeof(CatalogSectionV2) == 24, "FakePod V2 section layout mismatch");
+static_assert(sizeof(AlbumDiskRowV2) == 24, "FakePod V2 album row layout mismatch");
+static_assert(sizeof(TrackDiskRowV2) == 124, "FakePod V2 track row layout mismatch");
+static_assert(sizeof(ManifestFileHeaderV2) == 32, "FakePod V2 manifest header layout mismatch");
+static_assert(sizeof(ManifestDiskRowV2) == 24, "FakePod V2 manifest row layout mismatch");
+
+static NetMusicTrackRow* s_tracks = nullptr;
+static uint32_t s_track_count = 0;
+static char* s_pool = nullptr;
+static uint32_t s_pool_size = 0;
+static bool s_loaded = false;
+static bool s_base_loaded = false;
+static String s_error;
+static String s_base_url;
+static String s_username;
+static String s_password;
+static NetMusicSourceInfo s_sources[kMaxNetMusicSources];
+static uint8_t s_source_count = 0;
+static uint8_t s_active_source_idx = 0;
+static uint32_t s_source_track_count = 0;
+static uint32_t s_index_crc32 = 0;
+static uint32_t s_manifest_crc32 = 0;
+static uint64_t s_revision = 0;
+
+static String trim_copy(const String& value) {
+  String result = value;
+  result.trim();
+  return result;
 }
 
-static void strip_utf8_bom(String& s) {
-  if (s.length() >= 3 &&
-      (uint8_t)s[0] == 0xEF &&
-      (uint8_t)s[1] == 0xBB &&
-      (uint8_t)s[2] == 0xBF) {
-    s.remove(0, 3);
+static void strip_utf8_bom(String& value) {
+  if (value.length() >= 3 &&
+      static_cast<uint8_t>(value[0]) == 0xEF &&
+      static_cast<uint8_t>(value[1]) == 0xBB &&
+      static_cast<uint8_t>(value[2]) == 0xBF) {
+    value.remove(0, 3);
   }
 }
 
-static bool is_url_hex_digit(char c) {
-  return (c >= '0' && c <= '9') ||
-         (c >= 'a' && c <= 'f') ||
-         (c >= 'A' && c <= 'F');
-}
-
-static bool is_url_unreserved(uint8_t c) {
-  return (c >= 'a' && c <= 'z') ||
-         (c >= 'A' && c <= 'Z') ||
-         (c >= '0' && c <= '9') ||
-         c == '-' || c == '.' || c == '_' || c == '~';
-}
-
-static char url_hex_upper(uint8_t nibble) {
-  nibble &= 0x0F;
-  return nibble < 10
-      ? static_cast<char>('0' + nibble)
-      : static_cast<char>('A' + (nibble - 10));
-}
-
-// net_music.txt 第二列允许直接保存 UTF-8 原始路径。
-// 构建 HTTP URL 时才逐字节编码；已有的 %XX 路径保持原样，兼容旧列表。
-static size_t net_music_relative_path_start(const String& path) {
-  size_t start = 0;
-
-  while (start + 1 < path.length() &&
-         path[start] == '.' &&
-         (path[start + 1] == '/' || path[start + 1] == '\\')) {
-    start += 2;
+static bool text_path_safe(const String& value) {
+  if (value == ".." || value.startsWith("../") ||
+      value.indexOf("/../") >= 0 || value.endsWith("/..")) return false;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const uint8_t ch = static_cast<uint8_t>(value[i]);
+    if (ch == 0 || ch == '\r' || ch == '\n' || ch < 0x20 || ch == '|') return false;
   }
-
-  while (start < path.length() &&
-         (path[start] == '/' || path[start] == '\\')) {
-    ++start;
-  }
-
-  return start;
+  return true;
 }
 
-static size_t encoded_net_music_path_length(const String& path,
-                                            size_t start) {
-  size_t encoded_len = 0;
-
-  for (size_t i = start; i < path.length(); ++i) {
-    const uint8_t c = static_cast<uint8_t>(path[i]);
-
-    if (c == '/' || c == '\\' || is_url_unreserved(c)) {
-      ++encoded_len;
-      continue;
-    }
-
-    if (c == '%' &&
-        i + 2 < path.length() &&
-        is_url_hex_digit(path[i + 1]) &&
-        is_url_hex_digit(path[i + 2])) {
-      encoded_len += 3;
-      i += 2;
-      continue;
-    }
-
-    encoded_len += 3;
-  }
-
-  return encoded_len;
+static String normalize_relative_path(const String& raw) {
+  String value = trim_copy(raw);
+  value.replace('\\', '/');
+  while (value.startsWith("./")) value.remove(0, 2);
+  while (value.startsWith("/")) value.remove(0, 1);
+  while (value.endsWith("/") && value.length()) value.remove(value.length() - 1);
+  return value;
 }
 
-static void append_encoded_net_music_path(String& url,
-                                          const String& path,
-                                          size_t start) {
-  for (size_t i = start; i < path.length(); ++i) {
-    const uint8_t c = static_cast<uint8_t>(path[i]);
-
-    if (c == '/' || c == '\\') {
-      url += '/';
-      continue;
-    }
-
-    if (is_url_unreserved(c)) {
-      url += static_cast<char>(c);
-      continue;
-    }
-
-    // 旧列表已经写成 %E4%B8%AD 时不要再次编码成 %25E4...。
-    if (c == '%' &&
-        i + 2 < path.length() &&
-        is_url_hex_digit(path[i + 1]) &&
-        is_url_hex_digit(path[i + 2])) {
-      url += '%';
-      url += path[i + 1];
-      url += path[i + 2];
-      i += 2;
-      continue;
-    }
-
-    url += '%';
-    url += url_hex_upper(c >> 4);
-    url += url_hex_upper(c);
-  }
+static bool parse_u32(const String& raw, uint32_t* out) {
+  if (!out) return false;
+  String value = trim_copy(raw);
+  if (!value.length()) return false;
+  char* end = nullptr;
+  const unsigned long parsed = strtoul(value.c_str(), &end, 0);
+  if (end == value.c_str() || *end != '\0' || parsed > UINT32_MAX) return false;
+  *out = static_cast<uint32_t>(parsed);
+  return true;
 }
 
-static String normalize_source_path(const String& raw) {
-  String path = trim_copy(raw);
-  path.replace('\\', '/');
-
-  while (path.startsWith("./")) {
-    path.remove(0, 2);
-  }
-  while (path.startsWith("/")) {
-    path.remove(0, 1);
-  }
-  while (path.endsWith("/")) {
-    path.remove(path.length() - 1);
-  }
-
-  return path;
+static bool parse_u64(const String& raw, uint64_t* out) {
+  if (!out) return false;
+  String value = trim_copy(raw);
+  if (!value.length()) return false;
+  char* end = nullptr;
+  const unsigned long long parsed = strtoull(value.c_str(), &end, 0);
+  if (end == value.c_str() || *end != '\0') return false;
+  *out = static_cast<uint64_t>(parsed);
+  return true;
 }
 
-static void clear_source_config() {
-  for (uint8_t i = 0; i < kMaxNetMusicSources; ++i) {
-    s_sources[i] = NetMusicSourceInfo{};
-  }
-  s_source_count = 0;
-  s_active_source_idx = 0;
-}
-
-static void install_default_source() {
-  clear_source_config();
-  s_sources[0].name = "NAS音乐";
-  s_sources[0].relative_path = "";
-  s_sources[0].list_name = kNetMusicListName;
-  s_sources[0].valid = true;
-  s_source_count = 1;
-}
-
-static bool parse_source_line(const String& raw, NetMusicSourceInfo& out) {
-  String line = trim_copy(raw);
-  strip_utf8_bom(line);
-  line = trim_copy(line);
-
-  if (!line.length() || line.startsWith("#") || line.startsWith(";")) {
+static bool read_text_file(const char* path,
+                           size_t max_bytes,
+                           String& output,
+                           bool* missing = nullptr) {
+  output.remove(0);
+  if (missing) *missing = false;
+  StorageSdLockGuard guard(2500);
+  if (!guard) {
+    s_error = "sd_lock_timeout_read_config";
     return false;
   }
 
+  File32 file;
+  if (!file.open(path, O_RDONLY)) {
+    if (missing) *missing = true;
+    return true;
+  }
+  const uint64_t size = file.fileSize();
+  if (size > max_bytes) {
+    file.close();
+    s_error = "nas_config_file_too_large";
+    return false;
+  }
+  if (!output.reserve(static_cast<size_t>(size) + 1U)) {
+    file.close();
+    s_error = "nas_config_alloc_failed";
+    return false;
+  }
+  while (file.available()) {
+    const int value = file.read();
+    if (value < 0) break;
+    output += static_cast<char>(value);
+    if (output.length() > max_bytes) {
+      file.close();
+      output.remove(0);
+      s_error = "nas_config_file_too_large";
+      return false;
+    }
+  }
+  file.close();
+  return true;
+}
+
+static bool parse_base_config(const String& text) {
+  s_base_url.remove(0);
+  s_username.remove(0);
+  s_password.remove(0);
+
+  size_t start = 0;
+  while (start <= text.length()) {
+    int end = text.indexOf('\n', start);
+    if (end < 0) end = static_cast<int>(text.length());
+    String line = text.substring(start, static_cast<size_t>(end));
+    if (line.endsWith("\r")) line.remove(line.length() - 1);
+    strip_utf8_bom(line);
+
+    String check = trim_copy(line);
+    if (check.length() && !check.startsWith("#") && !check.startsWith(";")) {
+      const int equals = line.indexOf('=');
+      if (equals >= 0) {
+        String key = trim_copy(line.substring(0, equals));
+        key.toLowerCase();
+        String value = line.substring(equals + 1);
+        if (key == "base_url") {
+          value.trim();
+          s_base_url = value;
+        } else if (key == "username") {
+          value.trim();
+          s_username = value;
+        } else if (key == "password") {
+          s_password = value;
+        }
+      } else if (!s_base_url.length()) {
+        s_base_url = check;  // 兼容旧版只有一行 URL 的配置文件。
+      }
+    }
+
+    if (static_cast<size_t>(end) >= text.length()) break;
+    start = static_cast<size_t>(end) + 1U;
+  }
+
+  if (!s_base_url.startsWith("http://") || s_base_url.length() <= 7U) {
+    s_error = "nas_base_url_must_be_http";
+    return false;
+  }
+  if (s_username.length() > 63U || s_password.length() > 95U) {
+    s_error = "nas_webdav_credentials_too_long";
+    return false;
+  }
+  if (!s_base_url.endsWith("/")) s_base_url += "/";
+  return true;
+}
+
+static bool parse_source_line(const String& raw, NetMusicSourceInfo& source) {
+  String line = trim_copy(raw);
+  strip_utf8_bom(line);
+  line.trim();
+  if (!line.length() || line.startsWith("#") || line.startsWith(";")) return false;
+
   const int p1 = line.indexOf('|');
   const int p2 = p1 >= 0 ? line.indexOf('|', p1 + 1) : -1;
-
-  NetMusicSourceInfo source{};
+  source = NetMusicSourceInfo{};
   if (p1 < 0) {
     source.name = line;
     source.relative_path = line;
@@ -215,678 +351,1036 @@ static bool parse_source_line(const String& raw, NetMusicSourceInfo& out) {
     source.relative_path = p2 < 0
         ? trim_copy(line.substring(p1 + 1))
         : trim_copy(line.substring(p1 + 1, p2));
-    if (p2 >= 0) {
-      source.list_name = trim_copy(line.substring(p2 + 1));
-    }
+    if (p2 >= 0) source.list_name = trim_copy(line.substring(p2 + 1));
   }
 
-  source.relative_path = normalize_source_path(source.relative_path);
-  source.list_name = normalize_source_path(source.list_name);
-
+  source.relative_path = normalize_relative_path(source.relative_path);
+  source.list_name = normalize_relative_path(source.list_name);
+  if (!source.list_name.length() || source.list_name == "net_music.txt") {
+    source.list_name = kDefaultCatalogDirectory;
+  }
   if (!source.name.length()) {
-    source.name = source.relative_path.length()
-        ? source.relative_path
-        : String("NAS音乐");
+    source.name = source.relative_path.length() ? source.relative_path : String("NAS音乐");
   }
-  if (!source.list_name.length()) {
-    source.list_name = kNetMusicListName;
-  }
-
-  // 防止配置越出 Web 音乐根目录。
-  if (source.relative_path == ".." ||
-      source.relative_path.startsWith("../") ||
-      source.relative_path.indexOf("/../") >= 0 ||
-      source.list_name == ".." ||
-      source.list_name.startsWith("../") ||
-      source.list_name.indexOf("/../") >= 0) {
+  if (source.name.length() > 96U || source.relative_path.length() > 384U ||
+      source.list_name.length() > 192U ||
+      !text_path_safe(source.name) ||
+      !text_path_safe(source.relative_path) ||
+      !text_path_safe(source.list_name)) {
     return false;
   }
-
   source.valid = true;
-  out = source;
   return true;
 }
 
-static bool read_sources_locked() {
-  clear_source_config();
+static void install_default_source() {
+  s_source_count = 1;
+  s_sources[0] = NetMusicSourceInfo{};
+  s_sources[0].name = "NAS音乐";
+  s_sources[0].relative_path = "";
+  s_sources[0].list_name = kDefaultCatalogDirectory;
+  s_sources[0].valid = true;
+  s_active_source_idx = 0;
+}
 
-  File32 f = sd.open(kNetMusicSourcesPath, O_RDONLY);
-  if (!f) {
-    install_default_source();
-    LOGW("[网络音乐] 曲库源配置未找到，使用旧版单列表模式: %s",
-         kNetMusicSourcesPath);
-    return true;
-  }
-
-  while (f.available() && s_source_count < kMaxNetMusicSources) {
-    String line = f.readStringUntil('\n');
-    NetMusicSourceInfo source{};
-    if (!parse_source_line(line, source)) {
-      continue;
+static bool parse_sources_config(const String& text) {
+  s_source_count = 0;
+  size_t start = 0;
+  while (start <= text.length()) {
+    int end = text.indexOf('\n', start);
+    if (end < 0) end = static_cast<int>(text.length());
+    String line = text.substring(start, static_cast<size_t>(end));
+    String check = trim_copy(line);
+    strip_utf8_bom(check);
+    check.trim();
+    if (check.length() && !check.startsWith("#") && !check.startsWith(";")) {
+      NetMusicSourceInfo source;
+      if (parse_source_line(line, source) && s_source_count < kMaxNetMusicSources) {
+        s_sources[s_source_count++] = source;
+      }
     }
-
-    s_sources[s_source_count++] = source;
+    if (static_cast<size_t>(end) >= text.length()) break;
+    start = static_cast<size_t>(end) + 1U;
   }
-  f.close();
-
-  if (s_source_count == 0) {
-    install_default_source();
-    LOGW("[网络音乐] 曲库源配置没有有效条目，使用旧版单列表模式");
-    return true;
-  }
-
-  LOGI("[网络音乐] 曲库源配置加载成功：数量=%u",
-       (unsigned)s_source_count);
+  if (!s_source_count) install_default_source();
   return true;
 }
 
-static void restore_active_source_index() {
-  Preferences pref;
-  if (!pref.begin(kNetMusicPrefsNs, true)) {
-    s_active_source_idx = 0;
-    return;
-  }
-
-  const uint8_t saved = pref.getUChar(kNetMusicSourcePrefKey, 0);
-  pref.end();
-  s_active_source_idx = saved < s_source_count ? saved : 0;
+static void release_candidate(CatalogCandidate& candidate) {
+  if (candidate.pool) heap_caps_free(candidate.pool);
+  if (candidate.tracks) heap_caps_free(candidate.tracks);
+  candidate = CatalogCandidate{};
 }
 
-static bool persist_active_source_index() {
-  Preferences pref;
-  if (!pref.begin(kNetMusicPrefsNs, false)) {
-    return false;
-  }
-
-  const size_t written = pref.putUChar(kNetMusicSourcePrefKey, s_active_source_idx);
-  pref.end();
-  return written > 0;
-}
-
-static const NetMusicSourceInfo* active_source() {
-  if (s_source_count == 0 || s_active_source_idx >= s_source_count) {
-    return nullptr;
-  }
-
-  const NetMusicSourceInfo& source = s_sources[s_active_source_idx];
-  return source.valid ? &source : nullptr;
-}
-
-static String build_active_source_root_url() {
-  String url = s_base_url;
-  if (!url.endsWith("/")) {
-    url += "/";
-  }
-
-  const NetMusicSourceInfo* source = active_source();
-  if (!source || !source->relative_path.length()) {
-    return url;
-  }
-
-  const size_t start = net_music_relative_path_start(source->relative_path);
-  const size_t encoded_len =
-      encoded_net_music_path_length(source->relative_path, start);
-  (void)url.reserve(url.length() + encoded_len + 2);
-  append_encoded_net_music_path(url, source->relative_path, start);
-  if (!url.endsWith("/")) {
-    url += "/";
-  }
-  return url;
-}
-
-
-static void free_remote_offsets() {
-  if (s_offsets) {
-    heap_caps_free(s_offsets);
-  }
-
-  s_offsets = nullptr;
-  s_offsets_count = 0;
-  s_offsets_cap = 0;
-}
-
-static bool reserve_remote_offsets_capacity(uint32_t required_count) {
-  if (required_count <= s_offsets_cap) {
-    return true;
-  }
-
-  uint32_t new_cap = s_offsets_cap ? s_offsets_cap : 256;
-  while (new_cap < required_count) {
-    new_cap *= 2;
-  }
-
-  const size_t bytes = (size_t)new_cap * sizeof(uint32_t);
-  void* p = heap_caps_realloc(s_offsets, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!p) {
-    s_error = "net_music_offsets_psram_alloc_failed";
-    LOGE("[网络音乐] 偏移表 PSRAM 分配失败 need=%lu cap=%lu bytes=%u",
-         (unsigned long)required_count,
-         (unsigned long)new_cap,
-         (unsigned)bytes);
-    return false;
-  }
-
-  s_offsets = static_cast<uint32_t*>(p);
-  s_offsets_cap = new_cap;
-  return true;
-}
-
-static bool append_remote_offset(uint32_t offset) {
-  if (!reserve_remote_offsets_capacity(s_offsets_count + 1)) {
-    return false;
-  }
-
-  s_offsets[s_offsets_count++] = offset;
-  return true;
-}
-
-static void free_remote_list_buffer() {
-  if (s_list_buf) {
-    heap_caps_free(s_list_buf);
-  }
-
-  s_list_buf = nullptr;
-  s_list_len = 0;
-  s_list_cap = 0;
-}
-
-static void clear_loaded_list_state() {
-  free_remote_offsets();
-  free_remote_list_buffer();
+static void clear_loaded_catalog() {
+  if (s_tracks) heap_caps_free(s_tracks);
+  if (s_pool) heap_caps_free(s_pool);
+  s_tracks = nullptr;
+  s_track_count = 0;
+  s_pool = nullptr;
+  s_pool_size = 0;
   s_loaded = false;
+  s_source_track_count = 0;
+  s_index_crc32 = 0;
+  s_manifest_crc32 = 0;
+  s_revision = 0;
 }
 
-static bool reserve_remote_list_capacity(uint32_t required_len) {
-  // 多留 1 字节放 '\0'，方便调试和安全截断。
-  const uint32_t required_cap = required_len + 1;
-  if (required_cap <= s_list_cap) {
-    return true;
+static uint32_t crc32_update(uint32_t crc, const void* data, size_t size) {
+  const uint8_t* bytes = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= bytes[i];
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+      crc = (crc >> 1U) ^ (0xEDB88320U & (0U - (crc & 1U)));
+    }
   }
+  return crc;
+}
 
-  uint32_t new_cap = s_list_cap ? s_list_cap : 4096;
-  while (new_cap < required_cap) {
-    new_cap *= 2;
+static uint32_t crc32_end(uint32_t crc) {
+  return crc ^ 0xFFFFFFFFU;
+}
+
+static uint16_t expected_section_row_size(uint32_t type) {
+  switch (type) {
+    case 1: return 1;
+    case 2: return 8;
+    case 3: return 24;
+    case 4: return 8;
+    case 5: return 28;
+    case 6: return 36;
+    case 7: return 124;
+    default: return 0;
   }
+}
 
-  void* p = heap_caps_realloc(s_list_buf,
-                              new_cap,
-                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-  if (p) {
-    LOGI("[网络音乐] 列表内存使用 PSRAM cap=%lu", (unsigned long)new_cap);
+static uint32_t expected_section_count(uint32_t type, const CatalogFileHeaderV2& header) {
+  switch (type) {
+    case 1: return UINT32_MAX; // String-pool count is its byte length.
+    case 2: return header.artist_count;
+    case 3: return header.album_count;
+    case 4: return header.track_artist_ref_count;
+    case 5: return header.lyrics_ref_count;
+    case 6: return header.artwork_ref_count;
+    case 7: return header.track_count;
+    default: return 0;
   }
+}
 
-  if (!p) {
-    LOGW("[网络音乐] 列表 PSRAM 分配失败，禁止回落内部RAM cap=%lu",
-         (unsigned long)new_cap);
-    s_error = "net_music_memory_alloc_failed";
-    LOGE("[网络音乐] 列表内存分配失败 need=%lu cap=%lu",
-         (unsigned long)required_len,
-         (unsigned long)new_cap);
+static bool section_table_valid(const CatalogFileHeaderV2& header,
+                                const CatalogSectionV2 sections[7]) {
+  uint64_t next_offset = sizeof(CatalogFileHeaderV2) +
+                         sizeof(CatalogSectionV2) * 7U;
+  for (uint32_t i = 0; i < 7U; ++i) {
+    const CatalogSectionV2& section = sections[i];
+    if (section.type != i + 1U ||
+        section.row_size != expected_section_row_size(section.type) ||
+        section.offset != next_offset) return false;
+
+    const uint32_t expected_count = expected_section_count(section.type, header);
+    if (expected_count != UINT32_MAX && section.count != expected_count) return false;
+    if (section.type == 1U && section.count != section.size) return false;
+
+    const uint64_t expected_size =
+        static_cast<uint64_t>(section.count) * section.row_size;
+    if (expected_size != section.size) return false;
+    next_offset += section.size;
+    if (next_offset > header.file_size) return false;
+  }
+  return next_offset == header.file_size;
+}
+
+static bool read_exact(File32& file, void* out, size_t bytes) {
+  return file.read(out, bytes) == bytes;
+}
+
+static bool validate_index_file(File32& file,
+                                const RemoteCatalogMeta* expected,
+                                CatalogFileHeaderV2& header,
+                                CatalogSectionV2 sections[7]) {
+  if (!file.seek(0) ||
+      !read_exact(file, &header, sizeof(header)) ||
+      !read_exact(file, sections, sizeof(CatalogSectionV2) * 7U)) {
+    s_error = "v2_index_header_read_failed";
     return false;
   }
 
-  s_list_buf = static_cast<char*>(p);
-  s_list_cap = new_cap;
+  const uint64_t local_size = file.fileSize();
+  if (memcmp(header.magic, "FPCATV2", 7) != 0 ||
+      header.version != 6U ||
+      header.header_size != sizeof(CatalogFileHeaderV2) ||
+      header.section_entry_size != sizeof(CatalogSectionV2) ||
+      header.section_count != 7U ||
+      header.signature_mode != 1U ||
+      header.track_count > kMaxCatalogTracks ||
+      header.artist_count > kMaxCatalogTracks ||
+      header.album_count > kMaxCatalogTracks ||
+      header.track_artist_ref_count > 1000000U ||
+      header.lyrics_ref_count > 400000U ||
+      header.artwork_ref_count > kMaxCatalogTracks ||
+      header.file_size != local_size ||
+      header.file_size > kMaxCatalogIndexBytes ||
+      !section_table_valid(header, sections)) {
+    s_error = "v2_index_header_invalid_or_unsupported";
+    return false;
+  }
+
+  if (expected &&
+      (header.file_size != expected->index_size ||
+       header.track_count != expected->track_count ||
+       header.payload_crc32 != expected->index_crc32)) {
+    s_error = "v2_index_meta_mismatch";
+    return false;
+  }
+
+  uint8_t scratch[1024];
+  uint32_t payload_crc = 0xFFFFFFFFU;
+  for (uint32_t i = 0; i < 7U; ++i) {
+    const CatalogSectionV2& section = sections[i];
+    if (!file.seek(section.offset)) {
+      s_error = "v2_index_section_seek_failed";
+      return false;
+    }
+    uint32_t section_crc = 0xFFFFFFFFU;
+    uint32_t remaining = section.size;
+    while (remaining) {
+      const size_t request = remaining < sizeof(scratch) ? remaining : sizeof(scratch);
+      const size_t got = file.read(scratch, request);
+      if (got != request) {
+        s_error = "v2_index_section_read_failed";
+        return false;
+      }
+      section_crc = crc32_update(section_crc, scratch, got);
+      payload_crc = crc32_update(payload_crc, scratch, got);
+      remaining -= static_cast<uint32_t>(got);
+    }
+    if (crc32_end(section_crc) != section.crc32) {
+      s_error = "v2_index_section_crc_mismatch";
+      return false;
+    }
+  }
+  if (crc32_end(payload_crc) != header.payload_crc32) {
+    s_error = "v2_index_payload_crc_mismatch";
+    return false;
+  }
   return true;
 }
 
-static void shrink_remote_list_capacity_to_len(uint32_t len) {
-  if (!s_list_buf) {
-    return;
-  }
-
-  const uint32_t required_cap = len + 1;
-  if (required_cap >= s_list_cap) {
-    return;
-  }
-
-  void* p = heap_caps_realloc(s_list_buf,
-                              required_cap,
-                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-  if (p) {
-    s_list_buf = static_cast<char*>(p);
-    s_list_cap = required_cap;
-    s_list_buf[s_list_len] = '\0';
-  }
-}
-
-static bool append_remote_list_bytes(const uint8_t* data, uint32_t len) {
-  if (!data || len == 0) {
-    return true;
-  }
-
-  if (!reserve_remote_list_capacity(s_list_len + len)) {
+static bool validate_manifest_file(File32& index_file,
+                                   File32& manifest_file,
+                                   const CatalogFileHeaderV2& index_header,
+                                   const CatalogSectionV2 sections[7],
+                                   const RemoteCatalogMeta* expected,
+                                   uint32_t* out_manifest_crc) {
+  ManifestFileHeaderV2 header{};
+  const uint64_t local_size = manifest_file.fileSize();
+  if (!manifest_file.seek(0) ||
+      !read_exact(manifest_file, &header, sizeof(header)) ||
+      memcmp(header.magic, "FPMNFV2", 7) != 0 ||
+      header.version != 2U ||
+      header.header_size != sizeof(ManifestFileHeaderV2) ||
+      header.record_size != sizeof(ManifestDiskRowV2) ||
+      header.record_count != index_header.track_count ||
+      header.record_count > kMaxCatalogTracks ||
+      header.index_payload_crc32 != index_header.payload_crc32 ||
+      header.signature_mode != 1U ||
+      local_size != sizeof(ManifestFileHeaderV2) +
+          static_cast<uint64_t>(header.record_count) * sizeof(ManifestDiskRowV2)) {
+    s_error = "v2_manifest_header_invalid";
     return false;
   }
 
-  memcpy(s_list_buf + s_list_len, data, len);
-  s_list_len += len;
-  s_list_buf[s_list_len] = '\0';
+  if (expected &&
+      (local_size != expected->manifest_size ||
+       header.payload_crc32 != expected->manifest_crc32)) {
+    s_error = "v2_manifest_meta_mismatch";
+    return false;
+  }
+
+  if (!index_file.seek(sections[6].offset)) {
+    s_error = "v2_manifest_track_seek_failed";
+    return false;
+  }
+
+  uint32_t crc = 0xFFFFFFFFU;
+  for (uint32_t i = 0; i < header.record_count; ++i) {
+    TrackDiskRowV2 track{};
+    ManifestDiskRowV2 row{};
+    if (!read_exact(index_file, &track, sizeof(track)) ||
+        !read_exact(manifest_file, &row, sizeof(row))) {
+      s_error = "v2_manifest_row_read_failed";
+      return false;
+    }
+    crc = crc32_update(crc, &row, sizeof(row));
+    if (row.track_index != i ||
+        row.format != track.format ||
+        row.file_size_bytes != track.file_size_bytes ||
+        row.format > 6U) {
+      s_error = "v2_manifest_row_mismatch";
+      return false;
+    }
+  }
+
+  crc = crc32_end(crc);
+  if (crc != header.payload_crc32) {
+    s_error = "v2_manifest_payload_crc_mismatch";
+    return false;
+  }
+  if (out_manifest_crc) *out_manifest_crc = crc;
   return true;
 }
 
-static bool read_base_url_locked() {
-  s_base_url = "";
-  s_base_loaded = false;
+static bool valid_pool_string(const char* pool,
+                              uint32_t pool_size,
+                              uint32_t offset,
+                              bool allow_empty) {
+  if (offset == UINT32_MAX) return allow_empty;
+  if (!pool || offset >= pool_size) return false;
+  if (!allow_empty && pool[offset] == '\0') return false;
+  return memchr(pool + offset, '\0', pool_size - offset) != nullptr;
+}
 
-  File32 f = sd.open(kNetMusicBasePath, O_RDONLY);
-  if (!f) {
-    s_error = "net_music_base_missing";
-    LOGW("[网络音乐] base 文件未找到: %s", kNetMusicBasePath);
-    return false;
+static bool safe_track_path(const char* path) {
+  if (!path || !path[0]) return false;
+  const char* relative = path[0] == '/' ? path + 1 : path;
+  if (!relative[0] || strstr(relative, "../") ||
+      strcmp(relative, "..") == 0) return false;
+  if (strstr(relative, "/..") && relative[strlen(relative) - 1U] == '.') return false;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(relative);
+       *p; ++p) {
+    if (*p < 0x20U || *p == '\\') return false;
   }
-
-  while (f.available()) {
-    String line = f.readStringUntil('\n');
-    strip_utf8_bom(line);
-    line = trim_copy(line);
-
-    if (!line.length()) continue;
-    if (line.startsWith("#") || line.startsWith(";")) continue;
-
-    s_base_url = line;
-    break;
-  }
-
-  f.close();
-
-  if (!s_base_url.length()) {
-    s_error = "net_music_base_empty";
-    LOGW("[网络音乐] base URL 为空: %s", kNetMusicBasePath);
-    return false;
-  }
-
-  if (!s_base_url.endsWith("/")) {
-    s_base_url += "/";
-  }
-
-  s_base_loaded = true;
-  s_error = "";
-
-  LOGI("[网络音乐] base 加载成功: %s", s_base_url.c_str());
   return true;
 }
 
-static bool load_base_from_tf(uint32_t lock_timeout_ms) {
-  bool ok = false;
-  {
-    StorageSdLockGuard guard(lock_timeout_ms);
-    if (!guard) {
-      s_error = "sd_lock_failed_base";
-      LOGW("[网络音乐] 读取 base 失败：获取 SD 锁超时");
+static bool load_candidate_from_pair(const char* index_path,
+                                     const char* manifest_path,
+                                     const RemoteCatalogMeta* expected,
+                                     CatalogCandidate& candidate) {
+  release_candidate(candidate);
+  StorageSdLockGuard guard(8000);
+  if (!guard) {
+    s_error = "sd_lock_timeout_load_v2_catalog";
+    return false;
+  }
+
+  File32 index_file;
+  File32 manifest_file;
+  if (!index_file.open(index_path, O_RDONLY)) {
+    s_error = "v2_index_cache_missing";
+    return false;
+  }
+  if (!manifest_file.open(manifest_path, O_RDONLY)) {
+    index_file.close();
+    s_error = "v2_manifest_cache_missing";
+    return false;
+  }
+
+  CatalogFileHeaderV2 header{};
+  CatalogSectionV2 sections[7]{};
+  uint32_t manifest_crc = 0;
+  bool ok = validate_index_file(index_file, expected, header, sections) &&
+            validate_manifest_file(index_file, manifest_file, header, sections,
+                                   expected, &manifest_crc);
+  if (!ok) {
+    index_file.close();
+    manifest_file.close();
+    return false;
+  }
+
+  const CatalogSectionV2& pool_section = sections[0];
+  if (pool_section.size == 0U ||
+      pool_section.size > kMaxCatalogStringPoolBytes) {
+    index_file.close();
+    manifest_file.close();
+    s_error = "v2_string_pool_size_invalid";
+    return false;
+  }
+
+  candidate.pool = static_cast<char*>(heap_caps_malloc(
+      pool_section.size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!candidate.pool) {
+    index_file.close();
+    manifest_file.close();
+    s_error = "v2_string_pool_psram_alloc_failed";
+    return false;
+  }
+  candidate.pool_size = pool_section.size;
+  if (!index_file.seek(pool_section.offset)) {
+    index_file.close();
+    manifest_file.close();
+    release_candidate(candidate);
+    s_error = "v2_string_pool_seek_failed";
+    return false;
+  }
+  size_t pool_read = 0;
+  while (pool_read < candidate.pool_size) {
+    const size_t request = candidate.pool_size - pool_read < 4096U
+        ? candidate.pool_size - pool_read : 4096U;
+    const size_t got = index_file.read(
+        candidate.pool + pool_read, request);
+    if (got != request) {
+      index_file.close();
+      manifest_file.close();
+      release_candidate(candidate);
+      s_error = "v2_string_pool_read_failed";
+      return false;
+    }
+    pool_read += got;
+  }
+
+  uint32_t* album_title_offsets = nullptr;
+  if (header.album_count) {
+    album_title_offsets = static_cast<uint32_t*>(heap_caps_malloc(
+        static_cast<size_t>(header.album_count) * sizeof(uint32_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!album_title_offsets) {
+      index_file.close();
+      manifest_file.close();
+      release_candidate(candidate);
+      s_error = "v2_album_offsets_psram_alloc_failed";
+      return false;
+    }
+    if (!index_file.seek(sections[2].offset)) {
+      heap_caps_free(album_title_offsets);
+      index_file.close();
+      manifest_file.close();
+      release_candidate(candidate);
+      s_error = "v2_album_section_seek_failed";
+      return false;
+    }
+    for (uint32_t i = 0; i < header.album_count; ++i) {
+      AlbumDiskRowV2 album{};
+      if (!read_exact(index_file, &album, sizeof(album))) {
+        heap_caps_free(album_title_offsets);
+        index_file.close();
+        manifest_file.close();
+        release_candidate(candidate);
+        s_error = "v2_album_row_read_failed";
+        return false;
+      }
+      album_title_offsets[i] = album.title_off;
+    }
+  }
+
+  if (header.track_count) {
+    candidate.tracks = static_cast<NetMusicTrackRow*>(heap_caps_malloc(
+        static_cast<size_t>(header.track_count) * sizeof(NetMusicTrackRow),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!candidate.tracks) {
+      if (album_title_offsets) heap_caps_free(album_title_offsets);
+      index_file.close();
+      manifest_file.close();
+      release_candidate(candidate);
+      s_error = "v2_track_rows_psram_alloc_failed";
+      return false;
+    }
+  }
+
+  if (!index_file.seek(sections[6].offset)) {
+    if (album_title_offsets) heap_caps_free(album_title_offsets);
+    index_file.close();
+    manifest_file.close();
+    release_candidate(candidate);
+    s_error = "v2_track_section_seek_failed";
+    return false;
+  }
+
+  uint32_t supported_count = 0;
+  for (uint32_t i = 0; i < header.track_count; ++i) {
+    TrackDiskRowV2 disk{};
+    if (!read_exact(index_file, &disk, sizeof(disk))) {
+      if (album_title_offsets) heap_caps_free(album_title_offsets);
+      index_file.close();
+      manifest_file.close();
+      release_candidate(candidate);
+      s_error = "v2_track_row_read_failed";
+      return false;
+    }
+    if (disk.format != 1U && disk.format != 2U) continue;
+
+    if (!valid_pool_string(candidate.pool, candidate.pool_size,
+                           disk.path_off, false) ||
+        !valid_pool_string(candidate.pool, candidate.pool_size,
+                           disk.title_off, false) ||
+        !valid_pool_string(candidate.pool, candidate.pool_size,
+                           disk.display_artist_off, true) ||
+        !safe_track_path(candidate.pool + disk.path_off)) {
+      if (album_title_offsets) heap_caps_free(album_title_offsets);
+      index_file.close();
+      manifest_file.close();
+      release_candidate(candidate);
+      s_error = "v2_track_string_or_path_invalid";
       return false;
     }
 
-    ok = read_base_url_locked();
-    if (ok) {
-      ok = read_sources_locked();
+    uint32_t album_off = UINT32_MAX;
+    if (disk.album_id != UINT32_MAX) {
+      if (disk.album_id >= header.album_count) {
+        if (album_title_offsets) heap_caps_free(album_title_offsets);
+        index_file.close();
+        manifest_file.close();
+        release_candidate(candidate);
+        s_error = "v2_track_album_id_invalid";
+        return false;
+      }
+      album_off = album_title_offsets[disk.album_id];
+      if (!valid_pool_string(candidate.pool, candidate.pool_size,
+                             album_off, true)) album_off = UINT32_MAX;
+    }
+
+    // Avoid aggregate initialization: this project is also built with toolchains
+    // whose C++ language mode does not treat structs with default member
+    // initializers as aggregates.
+    NetMusicTrackRow track;
+    track.path_off = disk.path_off;
+    track.title_off = disk.title_off;
+    track.artist_off = disk.display_artist_off;
+    track.album_off = album_off;
+    track.duration_ms = disk.duration_ms;
+    track.format = disk.format;
+    candidate.tracks[supported_count++] = track;
+  }
+
+  if (album_title_offsets) heap_caps_free(album_title_offsets);
+  index_file.close();
+  manifest_file.close();
+
+  candidate.track_count = supported_count;
+  candidate.source_track_count = header.track_count;
+  candidate.index_crc32 = header.payload_crc32;
+  candidate.manifest_crc32 = manifest_crc;
+  candidate.revision = expected ? expected->revision : 0ULL;
+  return true;
+}
+
+static String encode_path_component_string(const String& raw) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  String encoded;
+  if (!encoded.reserve(raw.length() * 3U + 1U)) return String();
+  for (size_t i = 0; i < raw.length(); ++i) {
+    const uint8_t ch = static_cast<uint8_t>(raw[i]);
+    const bool unreserved =
+        (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' ||
+        ch == '_' || ch == '~';
+    if (unreserved || ch == '/') {
+      encoded += static_cast<char>(ch);
+    } else {
+      encoded += '%';
+      encoded += kHex[(ch >> 4U) & 0x0FU];
+      encoded += kHex[ch & 0x0FU];
     }
   }
-
-  if (ok) {
-    restore_active_source_index();
-    const NetMusicSourceInfo* source = active_source();
-    LOGI("[网络音乐] 当前曲库源：索引=%u 名称=%s 路径=%s",
-         (unsigned)s_active_source_idx,
-         source ? source->name.c_str() : "NAS音乐",
-         source ? source->relative_path.c_str() : "");
-  }
-  return ok;
+  return encoded;
 }
 
-static bool ensure_base_loaded() {
-  if (s_base_loaded && s_base_url.length()) {
-    return true;
-  }
-
-  // 正常情况下开机已经读取过 base。
-  // 这里是兜底：如果开机没读到，打开 NAS 时再读一次很小的 base 文件。
-  return load_base_from_tf(800);
+static bool append_encoded_path(String& url, const String& raw_path) {
+  String path = raw_path;
+  while (path.startsWith("/")) path.remove(0, 1);
+  if (!path.length()) return true;
+  String encoded = encode_path_component_string(path);
+  if (!encoded.length()) return false;
+  if (!url.endsWith("/")) url += '/';
+  url += encoded;
+  return true;
 }
 
-static String build_remote_list_url() {
-  String url = build_active_source_root_url();
-  const NetMusicSourceInfo* source = active_source();
-  const String list_name = source && source->list_name.length()
-      ? source->list_name
-      : String(kNetMusicListName);
-  const size_t start = net_music_relative_path_start(list_name);
-  const size_t encoded_len = encoded_net_music_path_length(list_name, start);
-  (void)url.reserve(url.length() + encoded_len + 1);
-  append_encoded_net_music_path(url, list_name, start);
+static String build_active_source_root_url() {
+  if (!s_base_url.length() || s_active_source_idx >= s_source_count) return String();
+  String url = s_base_url;
+  if (!append_encoded_path(url, s_sources[s_active_source_idx].relative_path)) {
+    s_error = "nas_source_path_encode_failed";
+    return String();
+  }
+  if (!url.endsWith("/")) url += '/';
   return url;
 }
 
-static bool download_remote_list_to_memory(bool cache_bust) {
-  free_remote_list_buffer();
+static String build_catalog_file_url(const char* filename) {
+  if (!filename || !*filename || s_active_source_idx >= s_source_count) return String();
+  String url = build_active_source_root_url();
+  if (!url.length()) return String();
+  if (!append_encoded_path(url, s_sources[s_active_source_idx].list_name)) {
+    s_error = "nas_catalog_directory_encode_failed";
+    return String();
+  }
+  if (!url.endsWith("/")) url += '/';
+  url += filename;
+  return url;
+}
 
+static void apply_webdav_auth(HTTPClient& http) {
+  if (s_username.length()) {
+    http.setAuthorization(s_username.c_str(), s_password.c_str());
+  }
+}
+
+static bool http_get_text(const String& url, size_t max_bytes, String& output) {
+  output.remove(0);
   if (!WiFi.isConnected()) {
-    s_error = "wifi_not_connected";
-    LOGW("[网络音乐] 下载列表失败：WiFi 未连接");
+    s_error = "wifi_disconnected";
     return false;
   }
-
-  String url = build_remote_list_url();
-  if (cache_bust) {
-    url += url.indexOf('?') >= 0 ? '&' : '?';
-    url += "esp32_reload=";
-    url += String((unsigned long)millis());
-  }
-  LOGI("[网络音乐] 下载列表到内存: %s", url.c_str());
-
   HTTPClient http;
-  http.setTimeout(6000);
+  http.setTimeout(kHttpTimeoutMs);
   http.setReuse(false);
-
   if (!http.begin(url)) {
-    s_error = "http_begin_failed";
-    LOGW("[网络音乐] HTTP begin 失败: %s", url.c_str());
+    s_error = "webdav_http_begin_failed";
     return false;
   }
-
-  if (cache_bust) {
-    http.addHeader("Cache-Control", "no-cache");
-    http.addHeader("Pragma", "no-cache");
-  }
-
+  apply_webdav_auth(http);
+  http.addHeader("Cache-Control", "no-cache");
   const int code = http.GET();
   if (code != HTTP_CODE_OK) {
-    s_error = "http_get_failed";
-    LOGW("[网络音乐] 下载列表失败 HTTP=%d URL=%s", code, url.c_str());
+    s_error = String("webdav_meta_http_") + String(code);
+    http.end();
+    return false;
+  }
+  const int content_size = http.getSize();
+  if (content_size > 0 && static_cast<size_t>(content_size) > max_bytes) {
+    s_error = "webdav_meta_too_large";
+    http.end();
+    return false;
+  }
+  output = http.getString();
+  http.end();
+  if (!output.length() || output.length() > max_bytes) {
+    s_error = "webdav_meta_body_invalid";
+    output.remove(0);
+    return false;
+  }
+  return true;
+}
+
+static bool parse_remote_meta(const String& text, RemoteCatalogMeta& meta) {
+  meta = RemoteCatalogMeta{};
+  bool magic_ok = false;
+  size_t start = 0;
+  while (start <= text.length()) {
+    int end = text.indexOf('\n', start);
+    if (end < 0) end = static_cast<int>(text.length());
+    String line = trim_copy(text.substring(start, static_cast<size_t>(end)));
+    strip_utf8_bom(line);
+    line.trim();
+    if (line == "FAKEPOD_NAS_V1") {
+      magic_ok = true;
+    } else if (line.length() && !line.startsWith("#")) {
+      const int equals = line.indexOf('=');
+      if (equals >= 0) {
+        String key = trim_copy(line.substring(0, equals));
+        String value = trim_copy(line.substring(equals + 1));
+        if (key == "catalog_version") (void)parse_u32(value, &meta.catalog_version);
+        else if (key == "revision") (void)parse_u64(value, &meta.revision);
+        else if (key == "tracks") (void)parse_u32(value, &meta.track_count);
+        else if (key == "index_size") (void)parse_u32(value, &meta.index_size);
+        else if (key == "index_crc32") (void)parse_u32(value, &meta.index_crc32);
+        else if (key == "manifest_size") (void)parse_u32(value, &meta.manifest_size);
+        else if (key == "manifest_crc32") (void)parse_u32(value, &meta.manifest_crc32);
+      }
+    }
+    if (static_cast<size_t>(end) >= text.length()) break;
+    start = static_cast<size_t>(end) + 1U;
+  }
+
+  const uint64_t expected_manifest_size =
+      sizeof(ManifestFileHeaderV2) +
+      static_cast<uint64_t>(meta.track_count) * sizeof(ManifestDiskRowV2);
+  return magic_ok &&
+         meta.catalog_version == 6U &&
+         meta.revision != 0ULL &&
+         meta.track_count <= kMaxCatalogTracks &&
+         meta.index_size >= sizeof(CatalogFileHeaderV2) + sizeof(CatalogSectionV2) * 7U &&
+         meta.index_size <= kMaxCatalogIndexBytes &&
+         meta.manifest_size == expected_manifest_size &&
+         meta.manifest_size <= sizeof(ManifestFileHeaderV2) +
+             static_cast<uint64_t>(kMaxCatalogTracks) * sizeof(ManifestDiskRowV2);
+}
+
+static bool download_binary_to_file(const String& url,
+                                    const char* destination_path,
+                                    uint32_t expected_size) {
+  if (!WiFi.isConnected()) {
+    s_error = "wifi_disconnected";
+    return false;
+  }
+
+  HTTPClient http;
+  http.setTimeout(kHttpTimeoutMs);
+  http.setReuse(false);
+  if (!http.begin(url)) {
+    s_error = "webdav_http_begin_failed";
+    return false;
+  }
+  apply_webdav_auth(http);
+  http.addHeader("Cache-Control", "no-cache");
+  const int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    s_error = String("webdav_catalog_http_") + String(code);
+    http.end();
+    return false;
+  }
+  const int content_size = http.getSize();
+  if (content_size > 0 && static_cast<uint32_t>(content_size) != expected_size) {
+    s_error = "webdav_catalog_content_length_mismatch";
     http.end();
     return false;
   }
 
-  const int content_len = http.getSize();
-  if (content_len > 0) {
-    (void)reserve_remote_list_capacity((uint32_t)content_len);
+  File32 file;
+  {
+    StorageSdLockGuard guard(2500);
+    if (!guard) {
+      s_error = "sd_lock_timeout_open_catalog_tmp";
+      http.end();
+      return false;
+    }
+    (void)sd.remove(destination_path);
+    if (!file.open(destination_path, O_WRONLY | O_CREAT | O_TRUNC)) {
+      s_error = "catalog_tmp_open_failed";
+      http.end();
+      return false;
+    }
   }
 
   WiFiClient* stream = http.getStreamPtr();
-  uint8_t chunk[kHttpChunkSize];
+  uint8_t buffer[kHttpChunkBytes];
+  uint32_t total = 0;
   uint32_t last_data_ms = millis();
-
-  while (http.connected()) {
-    const int avail = stream ? stream->available() : 0;
-
-    if (avail > 0) {
-      const uint32_t want =
-          (uint32_t)avail > kHttpChunkSize ? kHttpChunkSize : (uint32_t)avail;
-
-      const int got = stream->readBytes(chunk, want);
-      if (got > 0) {
-        if (!append_remote_list_bytes(chunk, (uint32_t)got)) {
-          http.end();
-          free_remote_list_buffer();
-          return false;
-        }
-
-        last_data_ms = millis();
-
-        if (content_len > 0 && s_list_len >= (uint32_t)content_len) {
+  bool ok = stream != nullptr;
+  while (ok && total < expected_size) {
+    const int available = stream->available();
+    if (available > 0) {
+      size_t request = static_cast<size_t>(available);
+      if (request > sizeof(buffer)) request = sizeof(buffer);
+      if (request > expected_size - total) request = expected_size - total;
+      const size_t got = stream->readBytes(buffer, request);
+      if (!got) {
+        ok = false;
+        s_error = "webdav_catalog_stream_read_failed";
+        break;
+      }
+      {
+        StorageSdLockGuard guard(2500);
+        if (!guard || file.write(buffer, got) != got) {
+          ok = false;
+          s_error = "catalog_tmp_write_failed";
           break;
         }
-
-        continue;
       }
+      total += static_cast<uint32_t>(got);
+      last_data_ms = millis();
+    } else {
+      if (!http.connected()) {
+        ok = false;
+        s_error = "webdav_catalog_stream_truncated";
+        break;
+      }
+      if (static_cast<uint32_t>(millis() - last_data_ms) > kHttpIdleTimeoutMs) {
+        ok = false;
+        s_error = "webdav_catalog_stream_timeout";
+        break;
+      }
+      delay(1);
     }
-
-    if (content_len > 0 && s_list_len >= (uint32_t)content_len) {
-      break;
-    }
-
-    if (millis() - last_data_ms > kHttpIdleTimeoutMs) {
-      s_error = "http_idle_timeout";
-      LOGW("[网络音乐] 下载列表超时 bytes=%lu URL=%s",
-           (unsigned long)s_list_len,
-           url.c_str());
-      http.end();
-      free_remote_list_buffer();
-      return false;
-    }
-
-    // 网络暂时没数据时主动让出 CPU，避免 AudioTask / WiFi 轮询触发看门狗。
-    delay(1);
   }
 
+  {
+    StorageSdLockGuard guard(2500);
+    if (guard) {
+      if (ok && total == expected_size && file.sync()) {
+        file.close();
+      } else {
+        file.close();
+        ok = false;
+      }
+    } else {
+      ok = false;
+      s_error = "sd_lock_timeout_close_catalog_tmp";
+    }
+  }
   http.end();
 
-  if (s_list_len == 0 || !s_list_buf) {
-    s_error = "net_music_list_empty";
-    LOGW("[网络音乐] 下载到的列表为空: %s", url.c_str());
-    free_remote_list_buffer();
+  if (!ok || total != expected_size) {
+    StorageSdLockGuard guard(2500);
+    if (guard) (void)sd.remove(destination_path);
+    if (!s_error.length()) s_error = "webdav_catalog_download_incomplete";
     return false;
   }
-
-  // 保险补 '\0'，后面不会依赖它遍历，但方便调试。
-  if (reserve_remote_list_capacity(s_list_len)) {
-    s_list_buf[s_list_len] = '\0';
-  }
-
-  LOGI("[网络音乐] 列表下载到内存完成 bytes=%lu",
-       (unsigned long)s_list_len);
-
   return true;
 }
 
-static bool parse_line(const String& raw, NetMusicItem* out) {
-  if (!out) return false;
-
-  String line = trim_copy(raw);
-  strip_utf8_bom(line);
-  line = trim_copy(line);
-
-  if (!line.length()) return false;
-  if (line.startsWith("#") || line.startsWith(";")) return false;
-
-  const int p1 = line.indexOf('|');
-  if (p1 <= 0) return false;
-
-  const int p2 = line.indexOf('|', p1 + 1);
-  const int p3 = p2 >= 0 ? line.indexOf('|', p2 + 1) : -1;
-  const int p4 = p3 >= 0 ? line.indexOf('|', p3 + 1) : -1;
-  const int p5 = p4 >= 0 ? line.indexOf('|', p4 + 1) : -1;
-
-  NetMusicItem item{};
-  item.title = trim_copy(line.substring(0, p1));
-
-  if (p2 < 0) {
-    item.encoded_path = trim_copy(line.substring(p1 + 1));
-  } else {
-    item.encoded_path = trim_copy(line.substring(p1 + 1, p2));
-
-    if (p3 < 0) {
-      item.format = trim_copy(line.substring(p2 + 1));
-    } else {
-      item.format = trim_copy(line.substring(p2 + 1, p3));
-
-      if (p4 < 0) {
-        item.artist = trim_copy(line.substring(p3 + 1));
-      } else {
-        item.artist = trim_copy(line.substring(p3 + 1, p4));
-
-        if (p5 < 0) {
-          item.album = trim_copy(line.substring(p4 + 1));
-        } else {
-          item.album = trim_copy(line.substring(p4 + 1, p5));
-          String duration = trim_copy(line.substring(p5 + 1));
-          item.duration_ms = (uint32_t)duration.toInt();
-        }
-      }
+static bool ensure_library_directory() {
+  StorageSdLockGuard guard(2500);
+  if (!guard) {
+    s_error = "sd_lock_timeout_create_library_dir";
+    return false;
+  }
+  if (!sd.exists(SystemPaths::kLibraryDir)) {
+    if (!sd.mkdir(SystemPaths::kLibraryDir)) {
+      s_error = "library_directory_create_failed";
+      return false;
     }
   }
-
-  if (!item.format.length()) {
-    item.format = "mp3";
-  }
-
-  item.format.toLowerCase();
-
-  const uint32_t title_space_changes =
-      text_normalize_display_spaces_inplace(item.title);
-  const uint32_t artist_space_changes =
-      text_normalize_display_spaces_inplace(item.artist);
-  const uint32_t album_space_changes =
-      text_normalize_display_spaces_inplace(item.album);
-  if (title_space_changes + artist_space_changes + album_space_changes > 0u) {
-    LOGD("[网络音乐] 已规范化标题空白：标题=%lu 歌手=%lu 专辑=%lu",
-         (unsigned long)title_space_changes,
-         (unsigned long)artist_space_changes,
-         (unsigned long)album_space_changes);
-  }
-
-  item.title.trim();
-  item.artist.trim();
-  item.album.trim();
-
-  if (!item.artist.length()) {
-    item.artist = "NAS";
-  }
-
-  if (!item.album.length()) {
-    item.album = "NAS";
-  }
-
-  item.valid =
-      item.title.length() > 0 &&
-      item.encoded_path.length() > 0 &&
-      (item.format == "mp3" || item.format == "flac");
-
-  *out = item;
-  return item.valid;
-}
-
-static bool copy_line_from_memory(uint32_t line_start, String& out) {
-  out = "";
-
-  if (!s_list_buf || line_start >= s_list_len) {
-    s_error = "net_music_index_out_of_range";
-    return false;
-  }
-
-  uint32_t pos = line_start;
-  while (pos < s_list_len && s_list_buf[pos] != '\n') {
-    ++pos;
-  }
-
-  uint32_t line_len = pos - line_start;
-
-  // 去掉 Windows 文本里的 '\r'
-  if (line_len > 0 && s_list_buf[line_start + line_len - 1] == '\r') {
-    --line_len;
-  }
-
-  if (line_len > kMaxNetMusicLineLen) {
-    s_error = "net_music_line_too_long";
-    LOGW("[网络音乐] 行 too long offset=%lu len=%lu",
-         (unsigned long)line_start,
-         (unsigned long)line_len);
-    return false;
-  }
-
-  out.reserve(line_len + 1);
-  for (uint32_t i = 0; i < line_len; ++i) {
-    out += s_list_buf[line_start + i];
-  }
-
   return true;
 }
 
-static bool read_item_from_memory(uint32_t idx, NetMusicItem* out) {
-  if (!out || idx >= s_offsets_count) {
-    s_error = "net_music_index_out_of_range";
+static bool promote_catalog_pair() {
+  const String index_path = SystemPaths::kNasCatalogIndexV2;
+  const String manifest_path = SystemPaths::kNasCatalogManifestV2;
+  const String index_tmp = index_path + ".tmp";
+  const String manifest_tmp = manifest_path + ".tmp";
+  const String index_bak = index_path + ".bak";
+  const String manifest_bak = manifest_path + ".bak";
+
+  StorageSdLockGuard guard(4000);
+  if (!guard) {
+    s_error = "sd_lock_timeout_promote_catalog";
+    return false;
+  }
+  (void)sd.remove(index_bak.c_str());
+  (void)sd.remove(manifest_bak.c_str());
+  const bool had_index = sd.exists(index_path.c_str());
+  const bool had_manifest = sd.exists(manifest_path.c_str());
+
+  if (had_index && !sd.rename(index_path.c_str(), index_bak.c_str())) {
+    s_error = "catalog_index_backup_failed";
+    return false;
+  }
+  if (had_manifest && !sd.rename(manifest_path.c_str(), manifest_bak.c_str())) {
+    if (had_index) (void)sd.rename(index_bak.c_str(), index_path.c_str());
+    s_error = "catalog_manifest_backup_failed";
     return false;
   }
 
-  String line;
-  if (!copy_line_from_memory(s_offsets[idx], line)) {
+  if (!sd.rename(index_tmp.c_str(), index_path.c_str())) {
+    if (had_index) (void)sd.rename(index_bak.c_str(), index_path.c_str());
+    if (had_manifest) (void)sd.rename(manifest_bak.c_str(), manifest_path.c_str());
+    s_error = "catalog_index_promote_failed";
+    return false;
+  }
+  if (!sd.rename(manifest_tmp.c_str(), manifest_path.c_str())) {
+    (void)sd.remove(index_path.c_str());
+    if (had_index) (void)sd.rename(index_bak.c_str(), index_path.c_str());
+    if (had_manifest) (void)sd.rename(manifest_bak.c_str(), manifest_path.c_str());
+    s_error = "catalog_manifest_promote_failed";
     return false;
   }
 
-  if (!parse_line(line, out)) {
-    s_error = "net_music_parse_failed";
-    LOGW("[网络音乐] parse 失败 idx=%lu", (unsigned long)idx);
-    return false;
-  }
-
+  (void)sd.remove(index_bak.c_str());
+  (void)sd.remove(manifest_bak.c_str());
   return true;
 }
 
-static bool build_remote_index_from_memory() {
-  free_remote_offsets();
-
-  uint32_t valid_count = 0;
-  uint32_t skipped_count = 0;
-  uint32_t truncate_len = s_list_len;
-  uint32_t pos = 0;
-
-  while (pos < s_list_len) {
-    const uint32_t line_start = pos;
-
-    while (pos < s_list_len && s_list_buf[pos] != '\n') {
-      ++pos;
-    }
-
-    bool kept_line = false;
-    String line;
-    if (copy_line_from_memory(line_start, line)) {
-      NetMusicItem probe{};
-      if (parse_line(line, &probe)) {
-        if (valid_count < kNetMusicMaxItems) {
-          if (!append_remote_offset(line_start)) {
-            s_loaded = false;
-            free_remote_offsets();
-            free_remote_list_buffer();
-            return false;
-          }
-          ++valid_count;
-          kept_line = true;
-        } else {
-          ++skipped_count;
-        }
-      }
-    }
-
-    if (pos < s_list_len && s_list_buf[pos] == '\n') {
-      ++pos;
-    }
-
-    if (kept_line) {
-      truncate_len = pos;
-    }
-  }
-
-  if (skipped_count > 0) {
-    LOGW("[网络音乐] 有效条目超过上限: 保留=%lu 跳过=%lu",
-         (unsigned long)valid_count,
-         (unsigned long)skipped_count);
-    if (truncate_len < s_list_len) {
-      s_list_len = truncate_len;
-      s_list_buf[s_list_len] = '\0';
-      shrink_remote_list_capacity_to_len(s_list_len);
-    }
-  }
-
-  if (valid_count == 0) {
-    s_loaded = false;
-    s_error = "net_music_no_valid_items";
-    LOGW("[网络音乐] 远程列表没有有效 MP3/FLAC 条目");
-    free_remote_offsets();
-    free_remote_list_buffer();
-    return false;
-  }
-
+static void publish_candidate(CatalogCandidate& candidate) {
+  clear_loaded_catalog();
+  s_pool = candidate.pool;
+  s_pool_size = candidate.pool_size;
+  s_tracks = candidate.tracks;
+  s_track_count = candidate.track_count;
+  s_source_track_count = candidate.source_track_count;
+  s_index_crc32 = candidate.index_crc32;
+  s_manifest_crc32 = candidate.manifest_crc32;
+  s_revision = candidate.revision;
   s_loaded = true;
-  s_error = "";
+  candidate = CatalogCandidate{};
+}
+
+static bool sync_and_load_catalog() {
+  if (!s_base_loaded && !net_music_catalog_load_base()) return false;
+
+  if (!WiFi.isConnected()) {
+    if (s_loaded) return true;
+    CatalogCandidate cached;
+    if (load_candidate_from_pair(SystemPaths::kNasCatalogIndexV2,
+                                 SystemPaths::kNasCatalogManifestV2,
+                                 nullptr, cached)) {
+      publish_candidate(cached);
+      s_error = "wifi_disconnected_using_cached_v2_catalog";
+      return true;
+    }
+    s_error = "wifi_disconnected_and_no_valid_v2_cache";
+    return false;
+  }
+
+  const String meta_url = build_catalog_file_url(kCatalogMetaName);
+  if (!meta_url.length()) {
+    if (!s_error.length()) s_error = "webdav_meta_url_build_failed";
+    return false;
+  }
+
+  String meta_text;
+  if (!http_get_text(meta_url, kMaxCatalogMetaBytes, meta_text)) {
+    if (s_loaded) return false;
+    CatalogCandidate cached;
+    if (load_candidate_from_pair(SystemPaths::kNasCatalogIndexV2,
+                                 SystemPaths::kNasCatalogManifestV2,
+                                 nullptr, cached)) {
+      publish_candidate(cached);
+      s_error = "webdav_meta_unavailable_using_cached_v2_catalog";
+      return true;
+    }
+    return false;
+  }
+
+  RemoteCatalogMeta meta{};
+  if (!parse_remote_meta(meta_text, meta)) {
+    s_error = "fakepod_catalog_meta_invalid_or_unsupported_version";
+    return false;
+  }
+
+  if (s_loaded &&
+      s_index_crc32 == meta.index_crc32 &&
+      s_manifest_crc32 == meta.manifest_crc32 &&
+      s_source_track_count == meta.track_count) {
+    s_revision = meta.revision;
+    s_error.remove(0);
+    return true;
+  }
+
+  CatalogCandidate candidate;
+  if (load_candidate_from_pair(SystemPaths::kNasCatalogIndexV2,
+                               SystemPaths::kNasCatalogManifestV2,
+                               &meta, candidate)) {
+    publish_candidate(candidate);
+    s_error.remove(0);
+    LOGI("[NAS V2] 使用本地缓存：曲目=%lu 支持=%lu revision=0x%016llX",
+         (unsigned long)s_source_track_count,
+         (unsigned long)s_track_count,
+         static_cast<unsigned long long>(s_revision));
+    return true;
+  }
+
+  if (!ensure_library_directory()) return false;
+
+  const String index_url = build_catalog_file_url(kCatalogIndexName);
+  const String manifest_url = build_catalog_file_url(kCatalogManifestName);
+  const String index_tmp = String(SystemPaths::kNasCatalogIndexV2) + ".tmp";
+  const String manifest_tmp = String(SystemPaths::kNasCatalogManifestV2) + ".tmp";
+  if (!index_url.length() || !manifest_url.length()) {
+    s_error = "webdav_catalog_url_build_failed";
+    return false;
+  }
+
+  if (!download_binary_to_file(index_url, index_tmp.c_str(), meta.index_size)) {
+    StorageSdLockGuard guard(2500);
+    if (guard) (void)sd.remove(manifest_tmp.c_str());
+    return false;
+  }
+  if (!download_binary_to_file(manifest_url, manifest_tmp.c_str(), meta.manifest_size)) {
+    StorageSdLockGuard guard(2500);
+    if (guard) (void)sd.remove(index_tmp.c_str());
+    return false;
+  }
+
+  if (!load_candidate_from_pair(index_tmp.c_str(),
+                                manifest_tmp.c_str(),
+                                &meta, candidate)) {
+    StorageSdLockGuard guard(2500);
+    if (guard) {
+      (void)sd.remove(index_tmp.c_str());
+      (void)sd.remove(manifest_tmp.c_str());
+    }
+    return false;
+  }
+
+  if (!promote_catalog_pair()) {
+    release_candidate(candidate);
+    StorageSdLockGuard guard(2500);
+    if (guard) {
+      (void)sd.remove(index_tmp.c_str());
+      (void)sd.remove(manifest_tmp.c_str());
+    }
+    return false;
+  }
+
+  publish_candidate(candidate);
+  s_error.remove(0);
+  LOGI("[NAS V2] 已同步 FakePod 曲库：源曲目=%lu 支持MP3/FLAC=%lu index=%luB manifest=%luB revision=0x%016llX",
+       (unsigned long)s_source_track_count,
+       (unsigned long)s_track_count,
+       (unsigned long)meta.index_size,
+       (unsigned long)meta.manifest_size,
+       static_cast<unsigned long long>(s_revision));
   return true;
+}
+
+static const char* pool_string(uint32_t offset) {
+  if (!s_pool || offset == UINT32_MAX || offset >= s_pool_size) return "";
+  return s_pool + offset;
+}
+
+static uint8_t lower_ascii(uint8_t ch) {
+  return ch < 0x80U ? static_cast<uint8_t>(tolower(ch)) : ch;
+}
+
+static bool contains_case_insensitive(const char* text, const char* query) {
+  if (!text || !query || !query[0]) return false;
+  for (const char* start = text; *start; ++start) {
+    const char* a = start;
+    const char* b = query;
+    while (*a && *b &&
+           lower_ascii(static_cast<uint8_t>(*a)) ==
+           lower_ascii(static_cast<uint8_t>(*b))) {
+      ++a;
+      ++b;
+    }
+    if (!*b) return true;
+  }
+  return false;
 }
 
 }  // namespace
 
 bool net_music_catalog_load_base() {
-  return load_base_from_tf(800);
+  clear_loaded_catalog();
+  s_base_loaded = false;
+  s_error.remove(0);
+  s_base_url.remove(0);
+  s_username.remove(0);
+  s_password.remove(0);
+  s_source_count = 0;
+  s_active_source_idx = 0;
+
+  if (!storage_is_ready()) {
+    s_error = "tf_card_not_ready";
+    return false;
+  }
+
+  String base_text;
+  bool base_missing = false;
+  if (!read_text_file(SystemPaths::kNetMusicBase, 2048U, base_text, &base_missing)) {
+    return false;
+  }
+  if (base_missing || !parse_base_config(base_text)) {
+    if (!s_error.length()) s_error = "nas_base_config_missing";
+    return false;
+  }
+
+  String sources_text;
+  bool sources_missing = false;
+  if (!read_text_file(SystemPaths::kNetMusicSources, 12U * 1024U,
+                      sources_text, &sources_missing)) {
+    return false;
+  }
+  if (sources_missing) install_default_source();
+  else parse_sources_config(sources_text);
+
+  Preferences prefs;
+  if (prefs.begin(kNetMusicPrefsNs, true)) {
+    const uint8_t saved = prefs.getUChar(kNetMusicSourcePrefKey, 0);
+    prefs.end();
+    s_active_source_idx = saved < s_source_count ? saved : 0;
+  }
+
+  s_base_loaded = true;
+  LOGI("[NAS V2] 配置加载完成：根=%s 用户名=%s 曲库源=%u 当前=%u 索引目录=%s",
+       s_base_url.c_str(),
+       s_username.length() ? "已配置" : "未配置",
+       (unsigned)s_source_count,
+       (unsigned)s_active_source_idx,
+       s_sources[s_active_source_idx].list_name.c_str());
+  return true;
 }
 
 uint8_t net_music_catalog_source_count() {
@@ -894,10 +1388,7 @@ uint8_t net_music_catalog_source_count() {
 }
 
 bool net_music_catalog_source_get(uint8_t idx, NetMusicSourceInfo* out) {
-  if (!out || idx >= s_source_count || !s_sources[idx].valid) {
-    return false;
-  }
-
+  if (!out || idx >= s_source_count) return false;
   *out = s_sources[idx];
   return true;
 }
@@ -907,120 +1398,39 @@ uint8_t net_music_catalog_active_source_index() {
 }
 
 String net_music_catalog_active_source_name() {
-  const NetMusicSourceInfo* source = active_source();
-  return source ? source->name : String("NAS音乐");
+  if (s_active_source_idx >= s_source_count) return String();
+  return s_sources[s_active_source_idx].name;
 }
 
 bool net_music_catalog_select_source(uint8_t idx) {
-  if (idx >= s_source_count || !s_sources[idx].valid) {
-    s_error = "net_music_source_out_of_range";
-    return false;
-  }
+  if (idx >= s_source_count) return false;
+  if (idx == s_active_source_idx) return true;
 
-  if (idx == s_active_source_idx) {
-    return true;
-  }
-
-  clear_loaded_list_state();
+  clear_loaded_catalog();
   s_active_source_idx = idx;
-  s_error = "";
-
-  if (!persist_active_source_index()) {
-    LOGW("[网络音乐] 当前曲库源 NVS 保存失败：索引=%u", (unsigned)idx);
+  Preferences prefs;
+  if (prefs.begin(kNetMusicPrefsNs, false)) {
+    prefs.putUChar(kNetMusicSourcePrefKey, idx);
+    prefs.end();
   }
-
-  LOGI("[网络音乐] 已切换曲库源：索引=%u 名称=%s 路径=%s，仅保留当前列表",
+  s_error.remove(0);
+  LOGI("[NAS V2] 已切换曲库源：%u %s 路径=%s 索引目录=%s",
        (unsigned)idx,
        s_sources[idx].name.c_str(),
-       s_sources[idx].relative_path.c_str());
+       s_sources[idx].relative_path.c_str(),
+       s_sources[idx].list_name.c_str());
   return true;
 }
 
 bool net_music_catalog_load() {
-  clear_loaded_list_state();
-  s_error = "";
-
-  // 打开 NAS 时只从 HTTP 下载列表到内存，不在 TF 卡读写 net_music.txt。
-  // 这里只使用开机已读入的 base；如果没有，再兜底读一次很小的 base 文件。
-  if (!ensure_base_loaded()) {
-    return false;
-  }
-
-  // 从 NAS 下载 net_music.txt 到内存。
-  if (!download_remote_list_to_memory(false)) {
-    s_loaded = false;
-    return false;
-  }
-
-  if (!build_remote_index_from_memory()) {
-    return false;
-  }
-
-  const NetMusicSourceInfo* source = active_source();
-  LOGI("[网络音乐] 列表加载完成：曲库=%s 歌曲=%lu 偏移=%u offset_bytes=%lu offset_psram=%d list_psram=%d base=%s 来源=memory",
-       source ? source->name.c_str() : "NAS音乐",
-       (unsigned long)s_offsets_count,
-       (unsigned)s_offsets_count,
-       (unsigned long)((size_t)s_offsets_cap * sizeof(uint32_t)),
-       s_offsets ? (esp_ptr_external_ram(s_offsets) ? 1 : 0) : 0,
-       s_list_buf ? (esp_ptr_external_ram(s_list_buf) ? 1 : 0) : 0,
-       build_active_source_root_url().c_str());
-
-  return true;
+  if (s_loaded) return true;
+  s_error.remove(0);
+  return sync_and_load_catalog();
 }
 
 bool net_music_catalog_reload() {
-  // 显式重载期间保留旧列表，只有新列表完整下载并建立索引后才替换。
-  uint32_t* old_offsets = s_offsets;
-  const uint32_t old_offsets_count = s_offsets_count;
-  const uint32_t old_offsets_cap = s_offsets_cap;
-  char* old_list_buf = s_list_buf;
-  const uint32_t old_list_len = s_list_len;
-  const uint32_t old_list_cap = s_list_cap;
-  const bool old_loaded = s_loaded;
-
-  s_offsets = nullptr;
-  s_offsets_count = 0;
-  s_offsets_cap = 0;
-  s_list_buf = nullptr;
-  s_list_len = 0;
-  s_list_cap = 0;
-  s_loaded = false;
-  s_error = "";
-
-  const bool ok =
-      ensure_base_loaded() &&
-      download_remote_list_to_memory(true) &&
-      build_remote_index_from_memory();
-
-  if (ok) {
-    if (old_offsets) heap_caps_free(old_offsets);
-    if (old_list_buf) heap_caps_free(old_list_buf);
-    s_error = "";
-
-    const NetMusicSourceInfo* source = active_source();
-    LOGI("[网络音乐] 当前列表重新读取完成：曲库=%s 歌曲=%lu",
-         source ? source->name.c_str() : "NAS音乐",
-         (unsigned long)s_offsets_count);
-    return true;
-  }
-
-  const String reload_error = s_error.length() ? s_error : String("net_music_reload_failed");
-  clear_loaded_list_state();
-
-  s_offsets = old_offsets;
-  s_offsets_count = old_offsets_count;
-  s_offsets_cap = old_offsets_cap;
-  s_list_buf = old_list_buf;
-  s_list_len = old_list_len;
-  s_list_cap = old_list_cap;
-  s_loaded = old_loaded;
-  s_error = reload_error;
-
-  LOGW("[网络音乐] 当前列表重新读取失败，已保留旧列表：错误=%s 旧歌曲=%lu",
-       reload_error.c_str(),
-       (unsigned long)old_offsets_count);
-  return false;
+  s_error.remove(0);
+  return sync_and_load_catalog();
 }
 
 bool net_music_catalog_is_loaded() {
@@ -1028,113 +1438,29 @@ bool net_music_catalog_is_loaded() {
 }
 
 uint32_t net_music_catalog_count() {
-  return s_offsets_count;
+  return s_track_count;
 }
 
 bool net_music_catalog_get(uint32_t idx, NetMusicItem* out) {
-  if (!s_loaded || !out) {
-    s_error = "net_music_not_loaded";
-    return false;
-  }
-
-  // NAS 列表在内存里，不再读 TF，不会和本地播放抢 SD 锁。
-  return read_item_from_memory(idx, out);
-}
-
-uint32_t net_music_catalog_search(const String& query,
-                                  uint16_t limit,
-                                  std::vector<NetMusicSearchHit>* out) {
-  if (out) {
-    out->clear();
-  }
-
-  if (!s_loaded) {
-    s_error = "net_music_not_loaded";
-    return 0;
-  }
-
-  String q = query;
-  q.trim();
-  q.toLowerCase();
-
-  if (!q.length()) {
-    s_error = "net_music_search_empty";
-    return 0;
-  }
-
-  if (limit == 0) {
-    limit = 20;
-  }
-
-  if (limit > 50) {
-    limit = 50;
-  }
-
-  uint32_t matched_total = 0;
-
-  for (uint32_t i = 0; i < s_offsets_count; ++i) {
-    String line;
-    if (!copy_line_from_memory(s_offsets[i], line)) {
-      continue;
-    }
-
-    NetMusicItem item{};
-    if (!parse_line(line, &item) || !item.valid) {
-      continue;
-    }
-
-    String haystack;
-    haystack.reserve(item.title.length() + item.artist.length() + item.album.length() + 4);
-    haystack += item.title;
-    haystack += " ";
-    haystack += item.artist;
-    haystack += " ";
-    haystack += item.album;
-    haystack.toLowerCase();
-
-    if (haystack.indexOf(q) < 0) {
-      continue;
-    }
-
-    ++matched_total;
-
-    if (out && out->size() < limit) {
-      NetMusicSearchHit hit{};
-      hit.idx = i;
-      hit.item = item;
-      out->push_back(hit);
-    }
-  }
-
-  LOGD("[网络音乐] search q=%s matched=%lu 返回数量=%u",
-       q.c_str(),
-       (unsigned long)matched_total,
-       out ? (unsigned)out->size() : 0);
-
-  return matched_total;
+  if (!out || !s_loaded || idx >= s_track_count || !s_tracks || !s_pool) return false;
+  const NetMusicTrackRow& row = s_tracks[idx];
+  out->title = pool_string(row.title_off);
+  out->encoded_path = pool_string(row.path_off);
+  out->artist = pool_string(row.artist_off);
+  out->album = pool_string(row.album_off);
+  out->format = row.format == 2U ? "flac" : "mp3";
+  out->duration_ms = row.duration_ms;
+  out->valid = out->encoded_path.length() > 0 && out->title.length() > 0;
+  return out->valid;
 }
 
 String net_music_catalog_build_url(const NetMusicItem& item) {
-  if (!item.valid || !item.encoded_path.length()) {
-    return String();
-  }
-
-  const size_t path_start =
-      net_music_relative_path_start(item.encoded_path);
-  if (path_start >= item.encoded_path.length()) {
-    return String();
-  }
-
-  const size_t encoded_len =
-      encoded_net_music_path_length(item.encoded_path, path_start);
-
+  if (!item.valid || !item.encoded_path.length()) return String();
   String url = build_active_source_root_url();
-  if (!url.reserve(url.length() + encoded_len + 1)) {
-    s_error = "net_music_url_alloc_failed";
+  if (!url.length() || !append_encoded_path(url, item.encoded_path)) {
+    s_error = "nas_track_url_encode_failed";
     return String();
   }
-
-  append_encoded_net_music_path(url, item.encoded_path, path_start);
   return url;
 }
 
@@ -1142,26 +1468,57 @@ String net_music_catalog_base_url() {
   return build_active_source_root_url();
 }
 
+String net_music_catalog_username() {
+  return s_username;
+}
+
+String net_music_catalog_password() {
+  return s_password;
+}
+
 String net_music_catalog_error() {
   return s_error;
 }
 
+uint32_t net_music_catalog_search(const String& query,
+                                  uint16_t limit,
+                                  std::vector<NetMusicSearchHit>* out) {
+  if (out) out->clear();
+  if (!s_loaded || !s_tracks || !s_pool) return 0;
+
+  String normalized = trim_copy(query);
+  if (!normalized.length()) return 0;
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < s_track_count; ++i) {
+    const NetMusicTrackRow& row = s_tracks[i];
+    const bool matched =
+        contains_case_insensitive(pool_string(row.title_off), normalized.c_str()) ||
+        contains_case_insensitive(pool_string(row.artist_off), normalized.c_str()) ||
+        contains_case_insensitive(pool_string(row.album_off), normalized.c_str());
+    if (!matched) continue;
+
+    if (out && out->size() < limit) {
+      NetMusicSearchHit hit;
+      hit.idx = i;
+      if (net_music_catalog_get(i, &hit.item)) out->push_back(hit);
+    }
+    ++total;
+  }
+  return total;
+}
+
 const char* net_music_catalog_path() {
-  return kNetMusicMemoryPath;
+  return SystemPaths::kNasCatalogIndexV2;
 }
 
 const char* net_music_catalog_base_path() {
-  return kNetMusicBasePath;
+  return SystemPaths::kNetMusicBase;
 }
 
 const char* net_music_catalog_sources_path() {
-  return kNetMusicSourcesPath;
+  return SystemPaths::kNetMusicSources;
 }
 
 void net_music_catalog_clear() {
-  clear_loaded_list_state();
-  s_base_loaded = false;
-  s_error = "";
-  s_base_url = "";
-  clear_source_config();
+  clear_loaded_catalog();
 }

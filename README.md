@@ -363,34 +363,38 @@ Music Radio|http://192.168.1.10:8000/live.mp3|mp3|Local|/System/assets/radio/rad
 
 ### NAS / HTTP 网络歌曲
 
-网络曲库由两级配置组成：
+NAS 曲库直接复用 **FakePod_Custom 的 FakePod V2 二进制格式**，不再使用或生成第二套 `net_music.txt`。
+
+设备侧只保留两类配置：
 
 ```text
 /System/config/net_music_base.txt
 /System/config/net_music_sources.txt
 ```
 
-开机只读取小型基础配置；进入 NAS 列表或 Web NAS 页面时，才下载当前源的 `net_music.txt`。
+- `net_music_base.txt`：WebDAV 根 URL、可选 Basic Auth 用户名和密码。
+- `net_music_sources.txt`：逻辑曲库名称、相对音乐目录、FakePod V2 索引目录。
 
-`net_music.txt` 不写入 TF 卡，而是存入内存并建立行偏移索引，避免与本地音频抢占 SD。
-
-网络歌曲记录格式：
-
-```text
-title|path|format|artist|album|duration_ms
-```
-
-后面的字段可按实际生成工具兼容处理。第二列可以是：
-
-- UTF-8 原始相对路径；固件在构造 URL 时编码
-- 旧版 `%XX` URL 编码路径；固件不会重复编码
-
-示例：
+每个 NAS 曲库源的索引目录默认是音乐根目录下的 `_FakePod/music-index/`，目录内必须放置 FakePod_Custom 生成的三个文件：
 
 ```text
-Track One|Artist/Track One.mp3|mp3|Artist|Album|215000
-Track Two|HiRes/Track Two.flac|flac|Artist|Album|0
+_FakePod/music-index/
+    fakepod_catalog.meta
+    music_index_v2.bin
+    music_manifest_v2.bin
 ```
+
+格式版本与 FakePod_Custom 保持一致：
+
+- Catalog：`FPCATV2`，version 6
+- Manifest：`FPMNFV2`，version 2
+- Meta：`FAKEPOD_NAS_V1`，包含 revision、文件大小和 CRC32
+
+设备先读取 Meta 判断远端版本，再按需下载 Index / Manifest；下载完成后校验文件头、分段 CRC、整体 CRC、Manifest 与 Track 的格式/文件大小关联。验证通过后才原子替换 TF 卡缓存。歌曲标题、歌手、专辑、格式、时长和原始 UTF-8 相对路径均直接从 V2 Catalog 读取。
+
+PC 端曲库生成工具使用 [FakePod_Custom 的 V2 NAS Catalog Builder](https://github.com/a505283042/FakePod_Custom/blob/main/tools/nas/build_nas_catalog_v2.py)。将输出目录指定为音乐根目录下的 `_FakePod/music-index`。不要再运行旧版 `net_music.txt` 列表生成器。
+
+当前播放器支持 MP3 和 FLAC；Catalog 中其它格式仍可保留在标准索引内，但本固件不会将其加入可播放 NAS 列表。
 
 网络 FLAC 使用 HTTP Range 可寻址音源：
 
@@ -403,16 +407,11 @@ Track Two|HiRes/Track Two.flac|flac|Artist|Album|0
 
 ### 多 NAS 曲库源
 
-`net_music_sources.txt` 用于声明多个逻辑曲库。设备只加载当前选中的一个源，切换源时释放旧列表和偏移表，再按需加载新源。NAS Web 页面可通过“重新读取列表文件”强制下载当前源最新的 `net_music.txt`；新列表完成下载和索引后才替换旧列表，失败时继续保留旧列表。
+`net_music_sources.txt` 用于声明多个逻辑曲库。设备只加载当前选中的一个源，切换源时释放旧曲库索引和字符串池，再按需检查 Meta 并同步对应的 V2 Catalog / Manifest。NAS Web 页面中的“重新读取列表”会重新检查远端 revision；只有校验完整的新索引才会替换当前缓存。
 
 根地址和曲库源可以从 Web 配置中心新建、编辑、排序和保存。“保存配置”只更新 TF 卡；“保存并应用”在两个文件都成功落盘后重新加载运行配置，不会在只写入一半时应用。
 
-NAS 侧列表可使用仓库中的工具生成：
-
-```text
-tools/music_library_scanner
-tools/nas
-```
+NAS 曲库由 FakePod_Custom 的 V2 Builder 生成；本播放器仓库中的旧版 `tools/nas` 文本列表生成器仅为历史兼容资料，不属于当前 NAS 曲库工作流。
 
 ---
 

@@ -2073,10 +2073,10 @@ static bool web_nas_relative_path_safe(const String& value)
 static bool web_nas_base_url_valid(const String& value, String* error)
 {
   if (!web_nas_text_valid(value, kWebNasMaxBaseUrlBytes, false) ||
-      !web_nas_has_http_scheme(value)) {
+      !value.startsWith("http://")) {
     return web_nas_set_error(
         error,
-        "NAS根地址必须以http://或https://开头，最多768字节");
+        "NAS WebDAV音乐根地址必须以http://开头（当前音频Range传输不支持HTTPS），最多768字节");
   }
   return true;
 }
@@ -2100,7 +2100,7 @@ static bool web_nas_source_valid(const WebNasConfigSource& source,
                           false) ||
       !web_nas_relative_path_safe(source.list_name)) {
     return web_nas_set_error(error,
-                             "列表文件名不能为空，最多192字节，且不能包含..、竖线或换行");
+                             "V2索引目录不能为空，最多192字节，且不能包含..、竖线或换行");
   }
   return true;
 }
@@ -2163,7 +2163,9 @@ static bool web_nas_parse_source_line(const String& raw,
         ? source.relative_path
         : String("NAS音乐");
   }
-  if (source.list_name.isEmpty()) source.list_name = "net_music.txt";
+  if (source.list_name.isEmpty() || source.list_name == "net_music.txt") {
+    source.list_name = "_FakePod/music-index";
+  }
 
   String item_error;
   if (!web_nas_source_valid(source, &item_error)) {
@@ -2201,23 +2203,57 @@ static bool web_nas_read_pending_text(const char* path,
 
 static bool web_nas_parse_base_text(const String& text,
                                     String& base_url,
+                                    String* username,
+                                    String* password,
                                     String* error)
 {
   base_url.remove(0);
+  if (username) username->remove(0);
+  if (password) password->remove(0);
+
   size_t start = 0;
   while (start <= text.length()) {
     int end = text.indexOf('\n', start);
     if (end < 0) end = static_cast<int>(text.length());
     String line = text.substring(start, static_cast<size_t>(end));
-    if (web_nas_parse_base_line(line, base_url)) break;
+    if (line.endsWith("\r")) line.remove(line.length() - 1);
+    web_nas_strip_utf8_bom(line);
+    String trimmed = web_trim_copy(line);
+    if (trimmed.length() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
+      const int equals = line.indexOf('=');
+      if (equals >= 0) {
+        String key = web_trim_copy(line.substring(0, equals));
+        key.toLowerCase();
+        String value = line.substring(equals + 1);
+        if (key == "base_url") {
+          value.trim();
+          base_url = web_nas_normalize_base_url(value);
+        } else if (key == "username" && username) {
+          value.trim();
+          *username = value;
+        } else if (key == "password" && password) {
+          *password = value; // 密码不 trim，保留用户输入的前后空格。
+        }
+      } else if (base_url.isEmpty()) {
+        // 兼容旧版只有一行 URL 的配置文件。
+        base_url = web_nas_normalize_base_url(trimmed);
+      }
+    }
     if (static_cast<size_t>(end) >= text.length()) break;
     start = static_cast<size_t>(end) + 1;
   }
 
   if (base_url.isEmpty()) {
-    return web_nas_set_error(error, "NAS根地址配置为空");
+    return web_nas_set_error(error, "NAS WebDAV音乐根地址配置为空");
   }
-  return web_nas_base_url_valid(base_url, error);
+  if (!web_nas_base_url_valid(base_url, error)) return false;
+  if (username && !web_nas_text_valid(*username, 63U, true)) {
+    return web_nas_set_error(error, "WebDAV用户名最多63字节，不能包含控制字符或竖线");
+  }
+  if (password && !web_nas_text_valid(*password, 95U, true)) {
+    return web_nas_set_error(error, "WebDAV密码最多95字节，不能包含控制字符或竖线");
+  }
+  return true;
 }
 
 static bool web_nas_parse_sources_text(
@@ -2332,7 +2368,9 @@ static bool web_validate_nas_base_file(File32& file, void*)
     text += static_cast<char>(value);
   }
   String base_url;
-  return web_nas_parse_base_text(text, base_url, nullptr);
+  String username;
+  String password;
+  return web_nas_parse_base_text(text, base_url, &username, &password, nullptr);
 }
 
 static bool web_validate_nas_sources_file(File32& file, void*)
@@ -2352,6 +2390,8 @@ static bool web_validate_nas_sources_file(File32& file, void*)
 }
 
 static bool web_load_nas_config(String& base_url,
+                                String& username,
+                                String& password,
                                 std::vector<WebNasConfigSource>& sources,
                                 String* error,
                                 String* warning,
@@ -2359,6 +2399,8 @@ static bool web_load_nas_config(String& base_url,
                                 bool* sources_pending)
 {
   base_url.remove(0);
+  username.remove(0);
+  password.remove(0);
   sources.clear();
   if (error) error->remove(0);
   if (warning) warning->remove(0);
@@ -2391,7 +2433,7 @@ static bool web_load_nas_config(String& base_url,
 
   if (base_text.length()) {
     String parse_error;
-    if (!web_nas_parse_base_text(base_text, base_url, &parse_error)) {
+    if (!web_nas_parse_base_text(base_text, base_url, &username, &password, &parse_error)) {
       return web_nas_set_error(error, parse_error);
     }
   }
@@ -2438,19 +2480,27 @@ static bool web_load_nas_config(String& base_url,
     WebNasConfigSource source{};
     source.name = "NAS音乐";
     source.relative_path = "";
-    source.list_name = "net_music.txt";
+    source.list_name = "_FakePod/music-index";
     sources.push_back(source);
   }
   return true;
 }
 
-static bool web_serialize_nas_base(const String& base_url, String& output)
+static bool web_serialize_nas_base(const String& base_url,
+                                   const String& username,
+                                   const String& password,
+                                   String& output)
 {
   output.remove(0);
-  output.reserve(base_url.length() + 160);
-  output += "# ESP32S3 Player NAS base URL\r\n";
-  output += "# 网页保存时先暂存PSRAM，安全窗口再写入TF卡\r\n";
+  output.reserve(base_url.length() + username.length() + password.length() + 192);
+  output += "# FakePod V2 WebDAV NAS configuration\r\n";
+  output += "# password is stored on the TF card; keep this file private\r\n";
+  output += "base_url=";
   output += base_url;
+  output += "\r\nusername=";
+  output += username;
+  output += "\r\npassword=";
+  output += password;
   output += "\r\n";
   return output.length() <= kWebNasBaseConfigMaxBytes;
 }
@@ -2462,7 +2512,7 @@ static bool web_serialize_nas_sources(
   output.remove(0);
   output.reserve(180 + sources.size() * 360);
   output += "# ESP32S3 Player NAS sources\r\n";
-  output += "# 名称|相对目录|列表文件名\r\n";
+  output += "# 名称|相对音乐目录|FakePod V2索引目录\r\n";
   for (const WebNasConfigSource& source : sources) {
     output += source.name;
     output += '|';
@@ -2488,13 +2538,56 @@ static String web_nas_arg(size_t index, const char* field)
 
 static bool web_parse_nas_save_request(
     String& base_url,
+    String& username,
+    String& password,
     std::vector<WebNasConfigSource>& sources,
     uint8_t& active_index,
     String& error)
 {
   error.remove(0);
   base_url = web_nas_normalize_base_url(s_server.arg("base_url"));
+  username = web_trim_copy(s_server.arg("username"));
+  password = s_server.arg("password");
+  const bool clear_password = s_server.arg("clear_password") == "1";
+  if (clear_password) {
+    password.remove(0);
+  } else if (!password.length() && username.length()) {
+    // 密码输入框不回传已保存密码；用户名未变且密码留空时保留旧密码。
+    String existing_text;
+    bool existing_missing = false;
+    String existing_error;
+    if (web_nas_read_pending_text(SystemPaths::kNetMusicBase,
+                                  kWebNasBaseConfigMaxBytes,
+                                  existing_text) ||
+        web_nas_read_file_text(SystemPaths::kNetMusicBase,
+                               kWebNasBaseConfigMaxBytes,
+                               existing_text,
+                               &existing_missing,
+                               &existing_error)) {
+      String old_base;
+      String old_username;
+      String old_password;
+      if (existing_text.length() &&
+          web_nas_parse_base_text(existing_text, old_base,
+                                  &old_username, &old_password, nullptr) &&
+          old_username == username) {
+        password = old_password;
+      } else if (old_username.length() && old_username != username) {
+        error = "WebDAV用户名已更改，请输入新密码";
+        return false;
+      }
+    }
+  }
+  if (!username.length()) password.remove(0);
   if (!web_nas_base_url_valid(base_url, &error)) return false;
+  if (!web_nas_text_valid(username, 63U, true)) {
+    error = "WebDAV用户名最多63字节";
+    return false;
+  }
+  if (!web_nas_text_valid(password, 95U, true)) {
+    error = "WebDAV密码最多95字节";
+    return false;
+  }
 
   if (!s_server.hasArg("count")) {
     error = "缺少NAS曲库源数量";
@@ -2520,7 +2613,9 @@ static bool web_parse_nas_save_request(
     source.name = web_trim_copy(web_nas_arg(i, "name"));
     source.relative_path = web_nas_normalize_path(web_nas_arg(i, "path"));
     source.list_name = web_nas_normalize_path(web_nas_arg(i, "list"));
-    if (source.list_name.isEmpty()) source.list_name = "net_music.txt";
+    if (source.list_name.isEmpty() || source.list_name == "net_music.txt") {
+      source.list_name = "_FakePod/music-index";
+    }
 
     String source_error;
     if (!web_nas_source_valid(source, &source_error)) {
@@ -2694,9 +2789,13 @@ static bool web_stage_nas_config_from_request(bool apply_after_commit,
 {
   deferred = false;
   String base_url;
+  String username;
+  String password;
   std::vector<WebNasConfigSource> sources;
   uint8_t active_index = 0;
   if (!web_parse_nas_save_request(base_url,
+                                  username,
+                                  password,
                                   sources,
                                   active_index,
                                   error)) {
@@ -2705,7 +2804,7 @@ static bool web_stage_nas_config_from_request(bool apply_after_commit,
 
   String base_serialized;
   String sources_serialized;
-  if (!web_serialize_nas_base(base_url, base_serialized) ||
+  if (!web_serialize_nas_base(base_url, username, password, base_serialized) ||
       !web_serialize_nas_sources(sources, sources_serialized)) {
     error = "NAS配置序列化失败或超过大小限制";
     return false;
@@ -2774,12 +2873,16 @@ static void web_handle_nas_config_get()
   }
 
   String base_url;
+  String username;
+  String password;
   std::vector<WebNasConfigSource> sources;
   String error;
   String warning;
   bool base_pending = false;
   bool sources_pending = false;
   const bool ok = web_load_nas_config(base_url,
+                                      username,
+                                      password,
                                       sources,
                                       &error,
                                       &warning,
@@ -2809,6 +2912,11 @@ static void web_handle_nas_config_get()
   head += web_json_escape(String(SystemPaths::kNetMusicSources));
   head += "\",\"base_url\":\"";
   head += web_json_escape(base_url);
+  head += "\",\"username\":\"";
+  head += web_json_escape(username);
+  head += "\",\"password_set\":";
+  head += password.length() ? "true" : "false";
+  head += ",\"base_pending\":";
   head += "\",\"base_pending\":";
   head += base_pending ? "true" : "false";
   head += ",\"sources_pending\":";

@@ -16,6 +16,9 @@ struct AudioMp3HttpSourceSnapshot {
   uint32_t last_update_ms = 0;
 };
 
+// 设置当前网络播放请求的 WebDAV Basic Auth。空用户名表示不发送认证头。
+void audio_mp3_audiotools_source_set_auth(const char* username, const char* password);
+
 // 创建新的网络音频操作编号。新编号会使上一条正在连接或读取的网络流尽快退出。
 uint32_t audio_mp3_audiotools_source_begin_operation();
 void audio_mp3_audiotools_source_cancel_operation();

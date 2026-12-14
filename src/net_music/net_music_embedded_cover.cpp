@@ -11,6 +11,7 @@
 #include <stdlib.h>
 
 #include "audio/audio_http_range_source.h"
+#include "net_music/net_music_catalog.h"
 #include "meta/meta_flac_cover.h"
 #include "meta/meta_id3_cover.h"
 #include "lyrics/lyrics.h"
@@ -277,6 +278,14 @@ static char* alloc_remote_lyrics_buffer(size_t cap)
   return buf;
 }
 
+static void apply_net_music_webdav_auth(HTTPClient& http)
+{
+  const String username = net_music_catalog_username();
+  if (!username.length()) return;
+  const String password = net_music_catalog_password();
+  http.setAuthorization(username.c_str(), password.c_str());
+}
+
 static bool http_get_lrc_text(const String& lrc_url,
                               uint32_t generation,
                               bool protect_flac_audio,
@@ -299,6 +308,7 @@ static bool http_get_lrc_text(const String& lrc_url,
   if (!http.begin(lrc_url)) {
     return false;
   }
+  apply_net_music_webdav_auth(http);
 
   const int code = http.GET();
   if (out_http_code) *out_http_code = code;
@@ -481,6 +491,7 @@ static bool http_range_get_exact(const String& url,
   if (!http.begin(url)) {
     return false;
   }
+  apply_net_music_webdav_auth(http);
 
   String range;
   range.reserve(32);

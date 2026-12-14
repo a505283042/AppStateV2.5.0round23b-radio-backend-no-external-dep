@@ -1,8 +1,16 @@
-ESP32 NAS 多曲库列表生成器 v5
+旧版 NAS 文本列表生成器（已弃用）
 
-1. 将 ffprobe.exe 放在本目录，或把 FFmpeg bin 加入 PATH。
-2. 双击 Run_NAS_Multi_Library_Generator_v5_FLAC.cmd。
-3. 默认同时扫描 .mp3 和 .flac。
-4. 输出格式：标题|原始中文相对路径|格式|歌手|专辑|时长毫秒。
-5. 未变化歌曲复用本地缓存，不重复执行 ffprobe。
-6. 固件需应用 NAS 原始 UTF-8 路径、多曲库和 NAS FLAC 补丁。
+当前播放器 NAS 曲库已统一切换为 FakePod_Custom 的 FakePod V2 格式，不再读取或生成 net_music.txt。
+
+请使用：
+https://github.com/a505283042/FakePod_Custom/blob/main/tools/nas/build_nas_catalog_v2.py
+
+输出目录应为 NAS 音乐根目录下的：
+_FakePod/music-index/
+
+目录中应包含：
+- fakepod_catalog.meta
+- music_index_v2.bin
+- music_manifest_v2.bin
+
+本目录中的 v5 文本列表生成脚本仅为旧版本留档，不要用于当前 FakePod V2 固件。

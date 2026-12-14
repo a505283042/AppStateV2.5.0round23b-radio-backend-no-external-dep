@@ -21,6 +21,9 @@ static constexpr const char* kWifiConfig = "/System/config/wifi.conf";
 static constexpr const char* kDefaultCover = "/System/assets/default_cover.jpg";
 static constexpr const char* kNetCoverLoading = "/System/assets/net_cover_loading.jpg";
 
+static constexpr const char* kNasCatalogIndexV2 = "/System/library/music_index_v2.bin";
+static constexpr const char* kNasCatalogManifestV2 = "/System/library/music_manifest_v2.bin";
+
 static constexpr const char* kMusicIndexV3 = "/System/library/music_index_v3.bin";
 static constexpr const char* kMusicManifestV1 = "/System/library/music_manifest_v1.bin";
 

@@ -35,6 +35,8 @@ struct AudioHttpRangeSourceSnapshot {
 };
 
 // 打开支持 HTTP Range 的文件。当前第一阶段只支持 http://。
+// 设置当前网络播放请求的 WebDAV Basic Auth。空用户名表示不发送认证头。
+void audio_http_range_source_set_auth(const char* username, const char* password);
 bool audio_http_range_source_open(const char* url, uint32_t operation_id);
 void audio_http_range_source_close();
 
