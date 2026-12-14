@@ -536,7 +536,12 @@ static void ui_task_entry(void*)
       const bool placeholder_due =
           (s_player_enter_time > 0 && (now_ms - s_player_enter_time) > 5000 && !s_screen_cleared);
 
-      if (placeholder_due || nfc_popup_visible || nfc_popup_dirty) {
+      // 弹窗 visible 是持续状态，不是每帧重绘信号。
+      // 无封面时直接绘制到 TFT；若持续 visible 就反复 fillScreen，会造成弹窗闪烁。
+      // 首次显示且底图尚未绘制时补画一次；后续只由 dirty（显示/内容变化/关闭）触发重绘。
+      const bool popup_needs_initial_draw = nfc_popup_visible && !s_screen_cleared;
+
+      if (placeholder_due || popup_needs_initial_draw || nfc_popup_dirty) {
         ui_draw_lock();
         tft.fillScreen(TFT_BLACK);
         tft.setFont(&g_font_cjk);
