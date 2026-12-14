@@ -150,8 +150,8 @@ static void app_handle_tf_removed()
 
     const PlayerSourceState source = player_source_get();
 
-    // TF 拔卡事件只发生一次，这里把本地与 NAS 两套状态一起保存。
-    // 当前是 NAS 时，本地快照保持上次状态；当前是本地时，NAS 快照保持上次状态。
+    // TF 拔卡事件只发生一次，这里保存当前音源；本地、NAS 和电台快照相互独立。
+    // 当前音源更新自己的快照，其余音源保留上次记录。
     // 不要放在 app_state_update() 高频循环里。
     (void)player_snapshot_save_to_nvs();
 

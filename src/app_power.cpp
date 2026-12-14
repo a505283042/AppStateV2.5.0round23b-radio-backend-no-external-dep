@@ -81,7 +81,7 @@ void app_power_save_and_shutdown()
     // 暂停请求和功放静音均由 AudioTask 串行处理，避免关机线程直接碰音频硬件。
     (void)audio_service_pause(true);
 
-    // 无论当前播放本地还是 NAS，都同时保存两套快照；当前音源只更新自己的那一套，另一套保持上次状态。
+    // 保存本地、NAS 和网络电台三类快照；当前音源更新自己的状态，其余音源保留上次记录。
     const bool snapshot_ok = player_snapshot_save_to_nvs();
 
     const bool list_ok = player_list_select_flush_persistent_state();

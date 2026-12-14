@@ -25,10 +25,12 @@ namespace {
 
 static const char* kPrefsNs = "playerst";
 static const char* kMetaKey = "meta_v1";
+static const char* kRadioKey = "radio_v1";
 static const char* kRetentionIndexKey = "index_v1";
-static const uint8_t kLocalSnapshotVersion = 2;
-static const uint8_t kNetSnapshotVersion = 1;
-static const uint8_t kMetaVersion = 1;
+static const uint8_t kLocalSnapshotVersion = 3;
+static const uint8_t kNetSnapshotVersion = 2;
+static const uint8_t kRadioSnapshotVersion = 1;
+static const uint8_t kMetaVersion = 2;
 static const uint8_t kRetentionIndexVersion = 1;
 static const uint32_t kDeferredRestoreDelayMs = 450;
 static constexpr uint8_t kMaxLocalSnapshotKeys = 4;
@@ -62,6 +64,19 @@ struct PlayerNetPersistSnapshotBlob {
     char format[16];
 };
 
+struct PlayerRadioPersistSnapshotBlob {
+    uint8_t version;
+    uint8_t active;
+    uint8_t user_paused;
+    uint8_t reserved0;
+    int32_t radio_idx;
+    char name[96];
+    char url[768];
+    char format[24];
+    char region[96];
+    char logo[512];
+};
+
 struct PlayerSnapshotMetaBlob {
     uint8_t version;
     uint8_t last_source;
@@ -87,11 +102,13 @@ struct PlayerSnapshotNvsStats {
 
 bool s_local_valid = false;
 bool s_net_valid = false;
+bool s_radio_valid = false;
 bool s_meta_valid = false;
 bool s_restore_armed = false;
 bool s_global_state_applied = false;
 PlayerPersistSnapshot s_local{};
 PlayerNetPersistSnapshot s_net{};
+PlayerRadioPersistSnapshot s_radio{};
 PlayerSnapshotSource s_last_source = PlayerSnapshotSource::None;
 uint8_t s_normal_volume = 80;
 uint8_t s_ui_view = (uint8_t)UI_VIEW_INFO;
@@ -532,14 +549,26 @@ static void snapshot_log_local(const char* prefix, const PlayerPersistSnapshot& 
 
 static void snapshot_log_net(const char* prefix, const PlayerNetPersistSnapshot& snap)
 {
-    LOGD("[快照] %s NAS：模式=%u 歌曲=%d/%lu 标题=%s 路径=%s 暂停=%d",
+    LOGD("[快照] %s NAS：模式=%u 歌曲=%d/%lu 标题=%s 活动=%d 暂停=%d 路径=%s",
          prefix,
          (unsigned)snap.play_mode,
          snap.track_idx,
          (unsigned long)snap.total_count,
          snap.title.c_str(),
-         snap.encoded_path.c_str(),
-         (int)snap.user_paused);
+         snap.active ? 1 : 0,
+         (int)snap.user_paused,
+         snap.encoded_path.c_str());
+}
+
+static void snapshot_log_radio(const char* prefix, const PlayerRadioPersistSnapshot& snap)
+{
+    LOGD("[快照] %s 电台：索引=%d 名称=%s 活动=%d 暂停=%d URL=%s",
+         prefix,
+         snap.radio_idx,
+         snap.name.c_str(),
+         snap.active ? 1 : 0,
+         snap.user_paused ? 1 : 0,
+         snap.url.c_str());
 }
 
 static bool snapshot_read_local_blob(Preferences& pref, PlayerPersistSnapshot& out)
@@ -557,7 +586,8 @@ static bool snapshot_read_local_blob(Preferences& pref, PlayerPersistSnapshot& o
         LOGW("[快照] 本地 blob 读取大小不匹配");
         return false;
     }
-    if (blob.version != kLocalSnapshotVersion && blob.version != 1) {
+    if (blob.version != kLocalSnapshotVersion &&
+        blob.version != 2 && blob.version != 1) {
         LOGW("[快照] 本地 blob 版本不支持：%u", (unsigned)blob.version);
         return false;
     }
@@ -568,7 +598,9 @@ static bool snapshot_read_local_blob(Preferences& pref, PlayerPersistSnapshot& o
     out.current_group_idx = (int)blob.current_group_idx;
     out.track_idx = (int)blob.track_idx;
     out.ui_view = blob.ui_view;
-    out.user_paused = blob.user_paused != 0;
+    // v1/v2 快照可能把关机时 AudioTask 的静音暂停误记为用户暂停。
+    // 新版 v3 才使用独立的用户暂停标志。
+    out.user_paused = blob.version >= 3 ? blob.user_paused != 0 : false;
     out.track_path = String(blob.track_path);
     snapshot_sanitize_ui_view(out.ui_view);
     return true;
@@ -586,7 +618,7 @@ static bool snapshot_read_net_blob(Preferences& pref, PlayerNetPersistSnapshot& 
         LOGW("[快照] NAS blob 读取大小不匹配：key=%s", key);
         return false;
     }
-    if (blob.version != kNetSnapshotVersion) {
+    if (blob.version != 1 && blob.version != kNetSnapshotVersion) {
         LOGW("[快照] NAS blob 版本不支持：%u", (unsigned)blob.version);
         return false;
     }
@@ -596,7 +628,9 @@ static bool snapshot_read_net_blob(Preferences& pref, PlayerNetPersistSnapshot& 
     out.track_idx = (int)blob.track_idx;
     out.total_count = blob.total_count;
     out.duration_ms = blob.duration_ms;
-    out.user_paused = blob.user_paused != 0;
+    // v1 快照也可能把关机静音暂停误记为用户暂停；迁移时按上次正在播放处理。
+    out.user_paused = blob.version >= 2 ? blob.user_paused != 0 : false;
+    out.active = blob.version >= 2 ? blob.reserved0 != 0 : true;
     out.encoded_path = String(blob.encoded_path);
     out.url = String(blob.url);
     out.title = String(blob.title);
@@ -604,6 +638,32 @@ static bool snapshot_read_net_blob(Preferences& pref, PlayerNetPersistSnapshot& 
     out.album = String(blob.album);
     out.format = String(blob.format);
     return out.track_idx >= 0;
+}
+
+static bool snapshot_read_radio_blob(Preferences& pref, PlayerRadioPersistSnapshot& out)
+{
+    if (!pref.isKey(kRadioKey) ||
+        pref.getBytesLength(kRadioKey) != sizeof(PlayerRadioPersistSnapshotBlob)) {
+        return false;
+    }
+
+    PlayerRadioPersistSnapshotBlob blob{};
+    if (pref.getBytes(kRadioKey, &blob, sizeof(blob)) != sizeof(blob) ||
+        blob.version != kRadioSnapshotVersion) {
+        LOGW("[快照] 电台 blob 读取失败或版本不支持");
+        return false;
+    }
+
+    out.version = blob.version;
+    out.radio_idx = (int)blob.radio_idx;
+    out.active = blob.active != 0;
+    out.user_paused = blob.user_paused != 0;
+    out.name = String(blob.name);
+    out.url = String(blob.url);
+    out.format = String(blob.format);
+    out.region = String(blob.region);
+    out.logo = String(blob.logo);
+    return !out.url.isEmpty();
 }
 
 static bool snapshot_read_meta_blob(Preferences& pref)
@@ -615,15 +675,26 @@ static bool snapshot_read_meta_blob(Preferences& pref)
 
     PlayerSnapshotMetaBlob blob{};
     if (pref.getBytes(kMetaKey, &blob, sizeof(blob)) != sizeof(blob) ||
-        blob.version != kMetaVersion) {
+        (blob.version != 1 && blob.version != kMetaVersion)) {
         return false;
     }
 
-    s_last_source = (blob.last_source == (uint8_t)PlayerSnapshotSource::NetTrack)
-        ? PlayerSnapshotSource::NetTrack
-        : (blob.last_source == (uint8_t)PlayerSnapshotSource::LocalTrack
-            ? PlayerSnapshotSource::LocalTrack
-            : PlayerSnapshotSource::None);
+    switch (blob.last_source) {
+        case (uint8_t)PlayerSnapshotSource::LocalTrack:
+            s_last_source = PlayerSnapshotSource::LocalTrack;
+            break;
+        case (uint8_t)PlayerSnapshotSource::NetTrack:
+            s_last_source = PlayerSnapshotSource::NetTrack;
+            break;
+        case (uint8_t)PlayerSnapshotSource::NetRadio:
+            s_last_source = blob.version >= 2
+                ? PlayerSnapshotSource::NetRadio
+                : PlayerSnapshotSource::None;
+            break;
+        default:
+            s_last_source = PlayerSnapshotSource::None;
+            break;
+    }
     s_normal_volume = blob.normal_volume > 100 ? 100 : blob.normal_volume;
     s_ui_view = blob.ui_view;
     snapshot_sanitize_ui_view(s_ui_view);
@@ -669,6 +740,7 @@ static bool snapshot_write_net_blob(Preferences& pref,
     blob.version = kNetSnapshotVersion;
     blob.play_mode = s_net.play_mode;
     blob.user_paused = s_net.user_paused ? 1 : 0;
+    blob.reserved0 = s_net.active ? 1 : 0;
     blob.track_idx = (int32_t)s_net.track_idx;
     blob.total_count = s_net.total_count;
     blob.duration_ms = s_net.duration_ms;
@@ -683,6 +755,34 @@ static bool snapshot_write_net_blob(Preferences& pref,
     if (written != sizeof(blob)) {
         LOGE("[快照] NAS 保存失败：key=%s 写入=%u 期望=%u",
              key, (unsigned)written, (unsigned)sizeof(blob));
+        return false;
+    }
+    return true;
+}
+
+static bool snapshot_write_radio_blob(Preferences& pref)
+{
+    if (!s_radio_valid) return true;
+    if (s_radio.url.isEmpty() || s_radio.url.length() >= 768U) {
+        LOGE("[快照] 电台保存失败：URL 为空或长度超限");
+        return false;
+    }
+
+    PlayerRadioPersistSnapshotBlob blob{};
+    blob.version = kRadioSnapshotVersion;
+    blob.active = s_radio.active ? 1 : 0;
+    blob.user_paused = s_radio.user_paused ? 1 : 0;
+    blob.radio_idx = (int32_t)s_radio.radio_idx;
+    s_radio.name.toCharArray(blob.name, sizeof(blob.name));
+    s_radio.url.toCharArray(blob.url, sizeof(blob.url));
+    s_radio.format.toCharArray(blob.format, sizeof(blob.format));
+    s_radio.region.toCharArray(blob.region, sizeof(blob.region));
+    s_radio.logo.toCharArray(blob.logo, sizeof(blob.logo));
+
+    const size_t written = pref.putBytes(kRadioKey, &blob, sizeof(blob));
+    if (written != sizeof(blob)) {
+        LOGE("[快照] 电台保存失败：写入=%u 期望=%u",
+             (unsigned)written, (unsigned)sizeof(blob));
         return false;
     }
     return true;
@@ -730,7 +830,8 @@ static bool snapshot_capture_local_state()
     snap.current_group_idx = player_playlist_get_current_group_idx();
     snap.track_idx = idx;
     snap.ui_view = s_ui_view;
-    snap.user_paused = player_control_is_user_paused() || audio_service_is_paused();
+    // 关机流程会先由 AudioTask 暂停以静音；这不是用户主动暂停。
+    snap.user_paused = player_control_is_user_paused();
 
     String path;
     if (player_recover_get_current_track_path(path)) {
@@ -761,7 +862,8 @@ static bool snapshot_capture_net_state(const PlayerSourceState& source)
     snap.artist = source.net_track_artist;
     snap.album = source.net_track_album;
     snap.format = source.net_track_format;
-    snap.user_paused = player_control_is_user_paused() || audio_service_is_paused();
+    snap.active = source.net_track_active;
+    snap.user_paused = player_control_is_user_paused();
 
     NetMusicItem item{};
     if (net_music_catalog_is_loaded() &&
@@ -781,6 +883,28 @@ static bool snapshot_capture_net_state(const PlayerSourceState& source)
     s_net_valid = true;
     s_last_source = PlayerSnapshotSource::NetTrack;
     snapshot_log_net("捕获", s_net);
+    return true;
+}
+
+static bool snapshot_capture_radio_state(const PlayerSourceState& source)
+{
+    if (source.radio_idx < 0 || source.radio_url.isEmpty()) return false;
+
+    PlayerRadioPersistSnapshot snap{};
+    snap.version = kRadioSnapshotVersion;
+    snap.radio_idx = source.radio_idx;
+    snap.name = source.radio_name;
+    snap.url = source.radio_url;
+    snap.format = source.radio_format;
+    snap.region = source.radio_region;
+    snap.logo = source.radio_logo;
+    snap.active = source.radio_active;
+    snap.user_paused = player_control_is_user_paused();
+
+    s_radio = snap;
+    s_radio_valid = true;
+    s_last_source = PlayerSnapshotSource::NetRadio;
+    snapshot_log_radio("捕获", s_radio);
     return true;
 }
 
@@ -807,12 +931,14 @@ bool player_snapshot_load_pending_from_nvs()
 {
     s_local_valid = false;
     s_net_valid = false;
+    s_radio_valid = false;
     s_meta_valid = false;
     s_restore_armed = false;
     s_global_state_applied = false;
     s_restore_not_before_ms = 0;
     s_local = PlayerPersistSnapshot{};
     s_net = PlayerNetPersistSnapshot{};
+    s_radio = PlayerRadioPersistSnapshot{};
     s_last_source = PlayerSnapshotSource::None;
     s_normal_volume = 80;
     s_ui_view = (uint8_t)UI_VIEW_INFO;
@@ -825,29 +951,36 @@ bool player_snapshot_load_pending_from_nvs()
 
     s_local_valid = snapshot_read_local_blob(pref, s_local);
     s_net_valid = snapshot_read_net_blob(pref, s_net);
+    s_radio_valid = snapshot_read_radio_blob(pref, s_radio);
     s_meta_valid = snapshot_read_meta_blob(pref);
     pref.end();
 
-    // 兼容旧版：只有本地 blob、没有 meta 时，从旧 blob 迁移全局音量和视图。
-    if (!s_meta_valid && s_local_valid) {
-        s_normal_volume = s_local.volume > 100 ? 100 : s_local.volume;
-        s_ui_view = s_local.ui_view;
-        snapshot_sanitize_ui_view(s_ui_view);
-        s_last_source = PlayerSnapshotSource::LocalTrack;
-        s_meta_valid = true;
+    if (!s_meta_valid) {
+        if (s_local_valid) {
+            s_normal_volume = s_local.volume > 100 ? 100 : s_local.volume;
+            s_ui_view = s_local.ui_view;
+            snapshot_sanitize_ui_view(s_ui_view);
+            s_last_source = PlayerSnapshotSource::LocalTrack;
+            s_meta_valid = true;
+        } else if (s_net_valid) {
+            s_last_source = PlayerSnapshotSource::NetTrack;
+        } else if (s_radio_valid) {
+            s_last_source = PlayerSnapshotSource::NetRadio;
+        }
     }
 
     if (s_local_valid) snapshot_log_local("已加载", s_local);
     if (s_net_valid) snapshot_log_net("已加载", s_net);
-    LOGD("[快照] 加载结果：本地=%d NAS=%d meta=%d 最后音源=%u 普通音量=%u",
+    if (s_radio_valid) snapshot_log_radio("已加载", s_radio);
+    LOGD("[快照] 加载结果：本地=%d NAS=%d 电台=%d meta=%d 最后音源=%u 普通音量=%u",
          s_local_valid ? 1 : 0,
          s_net_valid ? 1 : 0,
+         s_radio_valid ? 1 : 0,
          s_meta_valid ? 1 : 0,
          (unsigned)s_last_source,
          (unsigned)s_normal_volume);
 
-    // 开机阶段仍只自动恢复本地 UI，不主动加载 NAS 列表或连接网络。
-    return s_local_valid || s_net_valid || s_meta_valid;
+    return s_local_valid || s_net_valid || s_radio_valid || s_meta_valid;
 }
 
 bool player_snapshot_capture_current_source()
@@ -861,8 +994,10 @@ bool player_snapshot_capture_current_source()
     if (source.type == PlayerSourceType::NET_TRACK) {
         return snapshot_capture_net_state(source);
     }
+    if (source.type == PlayerSourceType::NET_RADIO) {
+        return snapshot_capture_radio_state(source);
+    }
 
-    // 网络电台不覆盖本地/NAS 两套音乐快照，也不改变最后音乐音源。
     return false;
 }
 
@@ -923,16 +1058,18 @@ bool player_snapshot_save_to_nvs()
     bool local_ok = snapshot_write_local_blob(pref,
                                               have_local_key ? local_key : nullptr);
     bool net_ok = false;
+    bool radio_ok = false;
     bool meta_ok = false;
     bool index_ok = false;
     if (local_ok) net_ok = snapshot_write_net_blob(pref, net_key);
-    if (local_ok && net_ok) meta_ok = snapshot_write_meta_blob(pref);
-    if (local_ok && net_ok && meta_ok) {
+    if (local_ok && net_ok) radio_ok = snapshot_write_radio_blob(pref);
+    if (local_ok && net_ok && radio_ok) meta_ok = snapshot_write_meta_blob(pref);
+    if (local_ok && net_ok && radio_ok && meta_ok) {
         index_ok = snapshot_write_retention_index(pref, index);
     }
 
     bool retried = false;
-    if (!(local_ok && net_ok && meta_ok && index_ok)) {
+    if (!(local_ok && net_ok && radio_ok && meta_ok && index_ok)) {
         retried = true;
         LOGW("[快照] 首次保存失败，收缩为当前 TF/NAS 快照后重试一次");
         snapshot_log_nvs_stats("重试前");
@@ -964,10 +1101,13 @@ bool player_snapshot_save_to_nvs()
         if (!net_ok && local_ok) {
             net_ok = snapshot_write_net_blob(pref, net_key);
         }
-        if (!meta_ok && local_ok && net_ok) {
+        if (!radio_ok && local_ok && net_ok) {
+            radio_ok = snapshot_write_radio_blob(pref);
+        }
+        if (!meta_ok && local_ok && net_ok && radio_ok) {
             meta_ok = snapshot_write_meta_blob(pref);
         }
-        if (!index_ok && local_ok && net_ok && meta_ok) {
+        if (!index_ok && local_ok && net_ok && radio_ok && meta_ok) {
             index_ok = snapshot_write_retention_index(pref, index);
         }
     }
@@ -975,17 +1115,19 @@ bool player_snapshot_save_to_nvs()
     pref.end();
     snapshot_log_nvs_stats(retried ? "重试后" : "保存后");
 
-    LOGI("[快照] 双快照保存：本地=%d/%d NAS=%d/%d meta=%d index=%d "
+    LOGI("[快照] 三类快照保存：本地=%d/%d NAS=%d/%d 电台=%d/%d meta=%d index=%d "
          "最后音源=%u 普通音量=%u",
          s_local_valid ? 1 : 0,
          local_ok ? 1 : 0,
          s_net_valid ? 1 : 0,
          net_ok ? 1 : 0,
+         s_radio_valid ? 1 : 0,
+         radio_ok ? 1 : 0,
          meta_ok ? 1 : 0,
          index_ok ? 1 : 0,
          (unsigned)s_last_source,
          (unsigned)s_normal_volume);
-    return local_ok && net_ok && meta_ok && index_ok;
+    return local_ok && net_ok && radio_ok && meta_ok && index_ok;
 }
 
 bool player_snapshot_reload_net_context_for_active_source()
@@ -1099,11 +1241,33 @@ PlayerSnapshotSource player_snapshot_last_source()
     return s_last_source;
 }
 
+bool player_snapshot_local_should_resume()
+{
+    return s_local_valid && !s_local.user_paused;
+}
+
+bool player_snapshot_net_should_resume()
+{
+    return s_net_valid && s_net.active && !s_net.user_paused;
+}
+
+bool player_snapshot_get_radio(PlayerRadioPersistSnapshot* out_snapshot)
+{
+    if (!out_snapshot || !s_radio_valid) return false;
+    *out_snapshot = s_radio;
+    return true;
+}
+
+bool player_snapshot_radio_should_resume()
+{
+    return s_radio_valid && s_radio.active && !s_radio.user_paused;
+}
+
 bool player_snapshot_begin_restore_on_player_enter()
 {
     snapshot_apply_global_state();
 
-    if (!s_local_valid) return false;
+    if (s_last_source != PlayerSnapshotSource::LocalTrack || !s_local_valid) return false;
     if (!storage_catalog_v3_ready() || storage_catalog_v3_track_count() == 0) {
         LOGW("[快照] 本地恢复已跳过：目录未就绪");
         return false;

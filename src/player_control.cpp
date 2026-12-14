@@ -1414,6 +1414,8 @@ bool player_play_radio_index(int idx)
 
 void player_stop_radio()
 {
+    player_control_mark_manual_stop();
+    (void)player_snapshot_capture_current_source();
     audio_radio_backend_stop();
     player_source_clear_radio();
 }
@@ -1627,6 +1629,7 @@ bool player_play_net_track_index(int idx)
 
 void player_stop_net_track()
 {
+    player_control_mark_manual_stop();
     (void)player_snapshot_capture_current_source();
     control_clear_net_track_start_pending();
     net_music_embedded_cover_cancel();

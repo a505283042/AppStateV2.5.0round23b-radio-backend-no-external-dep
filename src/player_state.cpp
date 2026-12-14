@@ -1,6 +1,7 @@
 #include "player_state.h"
 
 #include <Arduino.h>
+#include <WiFi.h>
 
 #include "app_flags.h"
 #include "app_alarm.h"
@@ -19,6 +20,9 @@
 #include "player_snapshot.h"
 #include "player_source.h"
 #include "audio/audio_radio_backend.h"
+#include "net_music/net_music_catalog.h"
+#include "radio/radio_catalog.h"
+#include "web/web_server.h"
 #include "storage/storage_catalog_v3.h"
 #include "storage/storage_types_v3.h"
 #include "storage/storage.h"
@@ -32,6 +36,7 @@ namespace {
 static constexpr uint8_t ALARM_VOLUME_RAMP_START = 5;
 static constexpr uint8_t ALARM_VOLUME_RAMP_STEP = 2;
 static constexpr uint32_t ALARM_VOLUME_RAMP_INTERVAL_MS = 500;
+static constexpr uint32_t BOOT_NETWORK_RESTORE_TIMEOUT_MS = 45000;
 
 struct AlarmVolumeRampState {
     bool active = false;
@@ -152,17 +157,141 @@ static bool player_handle_alarm_wake_only_boot()
     return true;
 }
 
-static void player_auto_resume_alarm_after_snapshot()
+static bool player_boot_play_local_snapshot()
 {
-    if (!app_alarm_should_auto_resume_last()) {
-        return;
+    const bool alarm_resume = app_alarm_should_auto_resume_last();
+    if (!alarm_resume && !player_snapshot_local_should_resume()) {
+        LOGI("[启动恢复] 上次本地播放已暂停，恢复曲目界面但不自动播放");
+        return true;
     }
 
-    player_begin_alarm_wakeup_volume_ramp();
-    // 闹钟开机只保留一个弹窗提示，播放器界面继续负责显示封面/播放状态。
-    ui_show_alarm_wakeup_popup("闹钟已响", "正在恢复播放");
-    player_toggle_play(PlayerToggleTrigger::Alarm);
-    player_mark_alarm_wakeup_handled("恢复上次播放");
+    if (alarm_resume) {
+        player_begin_alarm_wakeup_volume_ramp();
+        ui_show_alarm_wakeup_popup("闹钟已响", "正在恢复上次本地播放");
+    }
+
+    int idx = player_state_current_index();
+    if (idx < 0) idx = player_snapshot_local_track_index();
+    const bool ok = idx >= 0 && player_play_idx_v3((uint32_t)idx, true, true);
+    if (!ok) {
+        if (alarm_resume) {
+            player_cancel_alarm_wakeup_volume_ramp("本地快照恢复起播失败");
+            player_mark_alarm_wakeup_handled("本地快照恢复失败");
+        }
+        LOGE("[启动恢复] 本地快照起播失败：索引=%d", idx);
+        return false;
+    }
+
+    if (alarm_resume) {
+        player_mark_alarm_wakeup_handled("恢复上次本地播放");
+    }
+    LOGI("[启动恢复] 本地播放恢复成功：索引=%d", idx);
+    return true;
+}
+
+static bool player_boot_network_snapshot_available(PlayerSnapshotSource source)
+{
+    if (source == PlayerSnapshotSource::NetRadio) {
+        PlayerRadioPersistSnapshot radio{};
+        return player_snapshot_get_radio(&radio) && !radio.url.isEmpty();
+    }
+    if (source == PlayerSnapshotSource::NetTrack) {
+        return player_snapshot_net_track_index() >= 0;
+    }
+    return false;
+}
+
+static bool player_boot_network_snapshot_should_resume(PlayerSnapshotSource source)
+{
+    if (app_alarm_should_auto_resume_last()) return true;
+    if (source == PlayerSnapshotSource::NetRadio) {
+        return player_snapshot_radio_should_resume();
+    }
+    if (source == PlayerSnapshotSource::NetTrack) {
+        return player_snapshot_net_should_resume();
+    }
+    return false;
+}
+
+static bool player_boot_restore_network_source(PlayerSnapshotSource source)
+{
+    const bool alarm_resume = app_alarm_should_auto_resume_last();
+    bool ok = false;
+
+    if (source == PlayerSnapshotSource::NetRadio) {
+        PlayerRadioPersistSnapshot radio{};
+        if (!player_snapshot_get_radio(&radio)) {
+            LOGE("[启动恢复] 电台快照不可用");
+            return false;
+        }
+
+        int radio_idx = -1;
+        for (size_t i = 0; i < radio_catalog_count(); ++i) {
+            const RadioItem* item = radio_catalog_get(i);
+            if (item && item->valid && item->url == radio.url) {
+                radio_idx = (int)i;
+                break;
+            }
+        }
+        if (radio_idx < 0) {
+            LOGE("[启动恢复] 电台已不在当前列表：名称=%s URL=%s",
+                 radio.name.c_str(), radio.url.c_str());
+            return false;
+        }
+
+        if (alarm_resume) {
+            player_begin_alarm_wakeup_volume_ramp();
+            ui_show_alarm_wakeup_popup("闹钟已响", "正在恢复上次网络电台");
+        }
+        ok = player_play_radio_index(radio_idx);
+        if (ok) {
+            LOGI("[启动恢复] 网络电台恢复成功：索引=%d 名称=%s",
+                 radio_idx, radio.name.c_str());
+        }
+    } else if (source == PlayerSnapshotSource::NetTrack) {
+        if (!net_music_catalog_load()) {
+            LOGE("[启动恢复] NAS 曲库加载失败：%s",
+                 net_music_catalog_error().c_str());
+            return false;
+        }
+
+        int idx = player_snapshot_resolve_net_track_index(
+            player_snapshot_net_track_index());
+        if (idx < 0 || (uint32_t)idx >= net_music_catalog_count()) {
+            LOGE("[启动恢复] NAS 快照曲目不存在：索引=%d", idx);
+            return false;
+        }
+
+        if (alarm_resume) {
+            player_begin_alarm_wakeup_volume_ramp();
+            ui_show_alarm_wakeup_popup("闹钟已响", "正在恢复上次 NAS 播放");
+        }
+        ok = player_play_net_track_index(idx);
+        if (ok) {
+            LOGI("[启动恢复] NAS 播放恢复成功：索引=%d", idx);
+        }
+    }
+
+    if (alarm_resume) {
+        if (ok) {
+            player_mark_alarm_wakeup_handled("恢复上次网络播放");
+        } else {
+            player_cancel_alarm_wakeup_volume_ramp("网络快照恢复起播失败");
+        }
+    }
+    return ok;
+}
+
+static void player_boot_network_restore_failed(const char* reason)
+{
+    const char* detail = reason && reason[0] ? reason : "无法恢复上次网络播放";
+    player_control_mark_user_paused();
+    if (app_alarm_should_auto_resume_last()) {
+        ui_show_alarm_wakeup_popup("闹钟已响", detail);
+        player_mark_alarm_wakeup_handled("网络不可用，未能恢复上次播放");
+    } else {
+        ui_show_player_placeholder("网络播放恢复失败", detail);
+    }
 }
 
 static const char* player_nfc_bind_type_label(NfcBindType type)
@@ -933,8 +1062,10 @@ void player_state_run(void)
 
     static bool entered = false;
     static bool boot_restore_pending = false;
+    static PlayerSnapshotSource boot_restore_source = PlayerSnapshotSource::None;
+    static uint32_t boot_restore_wifi_deadline_ms = 0;
 
-    int track_count = player_track_count_for_dispatch();
+    const int track_count = player_track_count_for_dispatch();
 
     if (!entered) {
         entered = true;
@@ -954,36 +1085,77 @@ void player_state_run(void)
              (int)storage_catalog_v3_album_count(),
              track_count);
 
+        // 只有本地曲库已就绪时才初始化本地播放列表/重扫/NFC 运行时；
+        // 没有 TF 歌曲但存在网络快照时，仍允许独立恢复电台或 NAS。
+        if (track_count > 0) {
+            player_playlist_seed_rng_once();
+            player_recover_init_once();
+            player_binding_init_once();
+        }
+        player_source_reset();
+
+        // 先应用全局音量/UI视图；本地曲目恢复仍采用延迟流程。
+        const PlayerSnapshotSource last_source = player_snapshot_last_source();
+        boot_restore_pending = player_snapshot_begin_restore_on_player_enter();
+
+        if (last_source == PlayerSnapshotSource::LocalTrack && boot_restore_pending) {
+            boot_restore_source = PlayerSnapshotSource::LocalTrack;
+            LOGI("[启动恢复] 最后音源为本地，准备恢复上次曲目");
+            return;
+        }
+
+        if (last_source == PlayerSnapshotSource::NetRadio ||
+            last_source == PlayerSnapshotSource::NetTrack) {
+            boot_restore_source = last_source;
+
+            if (!player_boot_network_snapshot_available(last_source)) {
+                boot_restore_pending = false;
+                player_boot_network_restore_failed("上次网络播放快照缺失或无效");
+                return;
+            }
+
+            if (!player_boot_network_snapshot_should_resume(last_source)) {
+                boot_restore_pending = false;
+                player_control_mark_user_paused();
+                ui_show_player_placeholder(
+                    "上次网络音源已暂停",
+                    "保持停播状态；按播放键可手动恢复");
+                LOGI("[启动恢复] 上次网络音源未处于播放状态，不自动连接");
+                return;
+            }
+
+            if (!web_wifi_is_enabled()) {
+                boot_restore_pending = false;
+                player_boot_network_restore_failed("WiFi 总开关已关闭，未恢复网络播放");
+                return;
+            }
+
+            boot_restore_pending = true;
+            boot_restore_wifi_deadline_ms = millis() + BOOT_NETWORK_RESTORE_TIMEOUT_MS;
+            ui_show_player_placeholder("正在连接 WiFi", "连接成功后恢复上次网络播放");
+            if (app_alarm_should_auto_resume_last()) {
+                ui_show_alarm_wakeup_popup("闹钟已响", "等待 WiFi 连接后恢复播放");
+            }
+            LOGI("[启动恢复] 最后音源=%s，等待 STA 连接，超时=%lums",
+                 last_source == PlayerSnapshotSource::NetRadio ? "网络电台" : "NAS",
+                 (unsigned long)BOOT_NETWORK_RESTORE_TIMEOUT_MS);
+            return;
+        }
+
         if (track_count <= 0) {
             LOGE("[播放器] no 歌曲s");
-
             if (!storage_is_ready()) {
                 ui_show_player_placeholder("未插入TF卡", "插卡后自动加载");
             } else {
                 ui_show_player_placeholder("没有歌曲", "请检查 /Music 目录");
             }
-
             if (app_alarm_wakeup_pending()) {
                 player_mark_alarm_wakeup_handled("无可播放内容");
             }
             return;
         }
 
-        player_playlist_seed_rng_once();
-        player_recover_init_once();
-        player_binding_init_once();
-        
-        player_source_reset();
-
-        // 如果有开机快照，player_snapshot_begin_restore_on_player_enter()
-        // 内部会先恢复播放模式 / 分组，并重建一次播放列表。
-        // 因此这里不要提前重建，避免启动时 playlist_pos 重复构建两次。
-        boot_restore_pending = player_snapshot_begin_restore_on_player_enter();
-        if (boot_restore_pending) {
-            return;
-        }
-
-        // 没有快照时才按默认播放模式构建启动播放列表。
+        // 无有效快照时沿用原行为：播放默认列表首曲。
         player_playlist_force_rebuild();
         player_playlist_ensure_current();
 
@@ -1007,36 +1179,72 @@ void player_state_run(void)
         return;
     }
 
+    bool boot_network_waiting = false;
     if (boot_restore_pending) {
-        const PlayerSnapshotRestorePollResult restore_res = player_snapshot_poll_restore();
-        if (restore_res == PLAYER_SNAPSHOT_RESTORE_WAITING) {
+        if (boot_restore_source == PlayerSnapshotSource::LocalTrack) {
+            const PlayerSnapshotRestorePollResult restore_res =
+                player_snapshot_poll_restore();
+            if (restore_res == PLAYER_SNAPSHOT_RESTORE_WAITING) {
+                return;
+            }
+
+            boot_restore_pending = false;
+            if (restore_res == PLAYER_SNAPSHOT_RESTORE_DONE) {
+                (void)player_boot_play_local_snapshot();
+                return;
+            }
+
+            LOGW("[播放器] 本地开机快照恢复失败，回退到默认歌曲");
+            int start_idx = player_clamp_idx_for_dispatch(V3_TEST_START_INDEX);
+            if (start_idx < 0) {
+                LOGE("[播放器] 恢复回退后仍没有可播放歌曲");
+                if (app_alarm_wakeup_pending()) {
+                    player_mark_alarm_wakeup_handled("本地快照恢复失败且无默认歌曲");
+                }
+                return;
+            }
+            if (app_alarm_should_auto_resume_last()) {
+                player_begin_alarm_wakeup_volume_ramp();
+                ui_show_alarm_wakeup_popup("闹钟已响", "正在播放默认歌曲");
+            }
+            if (!player_play_idx_v3((uint32_t)start_idx, true, true)) {
+                player_cancel_alarm_wakeup_volume_ramp("恢复回退起播失败");
+                LOGE("[播放器] boot 播放失败：恢复回退后");
+            }
+            if (app_alarm_should_auto_resume_last()) {
+                player_mark_alarm_wakeup_handled("恢复失败后播放默认歌曲");
+            }
             return;
         }
 
-        boot_restore_pending = false;
-        if (restore_res == PLAYER_SNAPSHOT_RESTORE_DONE) {
-            player_auto_resume_alarm_after_snapshot();
+        // 用户在等待 WiFi 时手动选择了其他音源，则以用户操作为准。
+        if (player_source_type_get() != PlayerSourceType::NONE) {
+            boot_restore_pending = false;
+            LOGI("[启动恢复] 检测到用户已手动选择音源，取消自动网络恢复");
+        } else if (!web_wifi_is_enabled()) {
+            boot_restore_pending = false;
+            player_boot_network_restore_failed("WiFi 总开关已关闭，未恢复网络播放");
+            return;
+        } else if (WiFi.status() != WL_CONNECTED) {
+            if ((int32_t)(millis() - boot_restore_wifi_deadline_ms) >= 0) {
+                boot_restore_pending = false;
+                LOGW("[启动恢复] 等待 WiFi 连接超时：最后音源=%u",
+                     (unsigned)boot_restore_source);
+                player_boot_network_restore_failed("WiFi 连接超时，未恢复上次网络播放");
+                return;
+            }
+            // 不阻塞播放器主循环：等待期间仍处理按键、NFC 和列表 UI。
+            boot_network_waiting = true;
+        } else {
+            boot_restore_pending = false;
+            if (!player_boot_restore_network_source(boot_restore_source)) {
+                player_boot_network_restore_failed(
+                    boot_restore_source == PlayerSnapshotSource::NetRadio
+                        ? "网络电台恢复失败，请检查电台地址"
+                        : "NAS 恢复失败，请检查 NAS 地址、权限和曲库");
+            }
             return;
         }
-
-        LOGW("[播放器] 开机恢复失败，回退到默认歌曲");
-        int start_idx = player_clamp_idx_for_dispatch(V3_TEST_START_INDEX);
-        if (start_idx < 0) {
-            LOGE("[播放器] 恢复回退后仍没有可播放歌曲");
-            return;
-        }
-        if (app_alarm_should_auto_resume_last()) {
-            player_begin_alarm_wakeup_volume_ramp();
-            ui_show_alarm_wakeup_popup("闹钟已响", "正在播放默认歌曲");
-        }
-        if (!player_play_idx_v3((uint32_t)start_idx, true, true)) {
-            player_cancel_alarm_wakeup_volume_ramp("恢复回退起播失败");
-            LOGE("[播放器] boot 播放失败 恢复回退后");
-        }
-        if (app_alarm_should_auto_resume_last()) {
-            player_mark_alarm_wakeup_handled("恢复失败后播放默认歌曲");
-        }
-        return;
     }
 
     const AppRescanState rescan = app_rescan_state_get();
@@ -1103,7 +1311,8 @@ void player_state_run(void)
         return;
     }
 
-    if (player_control_try_auto_next(entered, s_started)) {
+    if (!boot_network_waiting &&
+        player_control_try_auto_next(entered, s_started)) {
         return;
     }
 
