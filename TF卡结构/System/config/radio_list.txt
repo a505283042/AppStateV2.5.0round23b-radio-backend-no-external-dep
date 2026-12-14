@@ -5,3 +5,4 @@
 达州综合广播|http://lhttp.qingting.fm/live/5022394/64k.mp3|mp3|资讯台|/System/radio_logo/5022394.jpg
 达州交通音乐广播|http://lhttp.qingting.fm/live/5022395/64k.mp3|mp3|资讯台|/System/radio_logo/5022395.jpg
 不修|http://192.168.1.105:8080/music/%E6%88%BF%E7%94%B0%E7%AB%8B%20-%20%E4%B8%8D%E4%BF%AE.mp3|mp3|NAS|NAS
+喜马拉雅音乐台|https://live.ximalaya.com/radio-first-page-app/live/966/64.m3u8|hls_aac|网络电台|

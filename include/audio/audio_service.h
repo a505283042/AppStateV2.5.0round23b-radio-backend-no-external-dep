@@ -81,6 +81,8 @@ bool audio_service_play_stream_mp3_async(const char* url, uint32_t* out_request_
 bool audio_service_play_stream_mp3_auto_offset_async(const char* url, uint32_t* out_request_id = nullptr);
 // NAS FLAC 使用 HTTP Range 可寻址音源。
 bool audio_service_play_stream_flac_async(const char* url, uint32_t* out_request_id = nullptr);
+// HLS live radio: M3U8 playlist + AAC/HE-AAC segments.
+bool audio_service_play_stream_hls_async(const char* url, uint32_t* out_request_id = nullptr);
 // NAS WebDAV 播放：凭据随 AudioRequest 入队，由 AudioTask 在打开音源前设置，避免跨任务竞态。
 bool audio_service_play_stream_mp3_auto_offset_auth_async(const char* url,
                                                           const char* username,

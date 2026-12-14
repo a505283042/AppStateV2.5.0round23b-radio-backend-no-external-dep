@@ -10,6 +10,7 @@ namespace {
 RadioBackendStatus s_status{};
 String s_station;
 String s_url;
+String s_format;
 String s_region;
 bool s_inited = false;
 bool s_session_active = false;
@@ -68,7 +69,10 @@ static bool error_is_retryable(const char* error)
          error_is(error, "stream_read_failed") ||
          error_is(error, "stream_interrupted") ||
          error_is(error, "stream_ended") ||
-         error_is(error, "stream_start_failed");
+         error_is(error, "stream_start_failed") ||
+         error_is(error, "hls_playlist_fetch_failed") ||
+         error_is(error, "hls_segment_download_failed") ||
+         error_is(error, "hls_stream_no_data_timeout");
 }
 
 static void restore_station_fields()
@@ -129,7 +133,11 @@ static bool queue_current_station(bool retrying)
   }
 
   uint32_t request_id = 0;
-  const bool queued = audio_service_play_stream_mp3_async(s_url.c_str(), &request_id);
+  const bool is_hls = s_format.equalsIgnoreCase("hls_aac") ||
+                      s_url.endsWith(".m3u8");
+  const bool queued = is_hls
+      ? audio_service_play_stream_hls_async(s_url.c_str(), &request_id)
+      : audio_service_play_stream_mp3_async(s_url.c_str(), &request_id);
   if (!queued || request_id == 0) {
     return false;
   }
@@ -229,6 +237,7 @@ bool audio_radio_backend_start(const RadioItem& item)
 
   s_station = item.name;
   s_url = item.url;
+  s_format = item.format;
   s_region = item.region;
   s_status = RadioBackendStatus{};
   s_session_active = true;
@@ -267,6 +276,7 @@ void audio_radio_backend_stop()
   s_retry_count = 0;
 
   audio_service_stop(true);
+  s_format = String();
   s_status = RadioBackendStatus{};
   s_status.supported = true;
   s_status.retry_limit = kRetryLimit;

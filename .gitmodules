@@ -1,0 +1,3 @@
+[submodule "lib/esp-adf-libs"]
+	path = lib/esp-adf-libs
+	url = https://github.com/espressif/esp-adf-libs.git

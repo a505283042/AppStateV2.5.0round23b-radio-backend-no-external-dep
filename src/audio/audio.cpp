@@ -10,6 +10,7 @@
 #include "audio/audio_i2s.h"
 #include "audio/audio_mp3.h"
 #include "audio/audio_flac.h"
+#include "audio/audio_hls_aac.h"
 #include "audio/audio_file.h"
 #include "audio/audio_service.h"
 #include "storage/storage_io.h"
@@ -18,7 +19,7 @@
 
 extern SdFat sd;   // 你工程已有全局 sd
 
-static enum { DEC_NONE, DEC_MP3, DEC_FLAC } g_dec = DEC_NONE;
+static enum { DEC_NONE, DEC_MP3, DEC_FLAC, DEC_HLS_AAC } g_dec = DEC_NONE;
 
 #ifndef AUDIO_SYNC_SNIFF_ON_PLAY
 #define AUDIO_SYNC_SNIFF_ON_PLAY 0
@@ -440,6 +441,7 @@ void audio_stop()
   // 这里无条件停止两个解码器，避免残留 source 影响下一首本地播放。
   audio_mp3_stop();
   audio_flac_stop();
+  audio_hls_aac_stop();
   g_dec = DEC_NONE;
   audio_set_total_ms(0);
 }
@@ -555,8 +557,31 @@ bool audio_play_stream_flac(const char* url, uint32_t operation_id)
   return ok;
 }
 
+bool audio_play_stream_hls_aac(const char* url, uint32_t operation_id)
+{
+  audio_stop();
+  audio_clear_end_state_for_new_play();
+  audio_reset_play_pos();
+  audio_set_total_ms(0);
+  if (!url || !*url) return false;
+
+  LOGI("[音频] 播放 HLS/AAC 电台：%s", url);
+  const bool ok = audio_hls_aac_start_url(url, operation_id);
+  if (ok) g_dec = DEC_HLS_AAC;
+  return ok;
+}
+
 void audio_loop()
 {
+  if (g_dec == DEC_HLS_AAC) {
+    if (!audio_hls_aac_loop()) {
+      const AudioPlaybackEndReason reason = audio_hls_aac_get_end_reason();
+      g_dec = DEC_NONE;
+      audio_hls_aac_stop();
+      audio_publish_end_state(reason);
+    }
+    return;
+  }
   if (g_dec == DEC_MP3) {
     if (!audio_mp3_loop()) {
       const AudioPlaybackEndReason reason = audio_mp3_get_end_reason();

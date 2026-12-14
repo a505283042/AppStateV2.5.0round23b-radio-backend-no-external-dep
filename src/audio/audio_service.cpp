@@ -16,6 +16,7 @@
 #include "audio/audio_file.h"
 #include "audio/audio_mp3.h"
 #include "audio/audio_flac.h"
+#include "audio/audio_hls_aac.h"
 #include "audio/audio_http_range_source.h"
 #include "audio/audio_mp3_source_audiotools.h"
 #include "audio/audio_i2s.h"
@@ -67,6 +68,7 @@ enum AudioCmdType : uint8_t {
   CMD_STEP_USER_VOLUME = 13,
   CMD_PLAY_STREAM_FLAC = 14,
   CMD_SEEK_MS = 15,
+  CMD_PLAY_STREAM_HLS_AAC = 16,
 };
 
 struct AudioRequest {
@@ -189,6 +191,7 @@ enum class AudioNetworkCodecKind : uint8_t {
   None = 0,
   Mp3,
   Flac,
+  HlsAac,
 };
 
 static AudioNetworkCodecKind s_task_network_codec = AudioNetworkCodecKind::None;
@@ -401,21 +404,40 @@ static void audio_task_publish_state()
   AudioNetworkStateSnapshot network_snapshot{};
   AudioMp3HttpSourceSnapshot mp3_source{};
   AudioHttpRangeSourceSnapshot flac_source{};
+  AudioHlsAacSnapshot hls_source{};
   (void)audio_mp3_audiotools_source_get_snapshot(&mp3_source);
   (void)audio_http_range_source_get_snapshot(&flac_source);
+  (void)audio_hls_aac_get_snapshot(&hls_source);
 
   const bool mp3_active = audio_mp3_is_active() && audio_mp3_is_stream_source();
   const bool flac_active = audio_flac_is_active() && audio_flac_is_network_source();
+  const bool hls_active = audio_hls_aac_is_active();
 
   network_snapshot.start_request_id = s_task_network_request_id;
   network_snapshot.start_phase = s_task_network_start_phase;
-  network_snapshot.active = mp3_active || flac_active;
+  network_snapshot.active = mp3_active || flac_active || hls_active;
 
+  const bool hls_context =
+      s_task_network_codec == AudioNetworkCodecKind::HlsAac ||
+      hls_active || hls_source.open;
   const bool flac_context =
       s_task_network_codec == AudioNetworkCodecKind::Flac ||
       flac_active || flac_source.open;
 
-  if (flac_context) {
+  if (hls_context) {
+    network_snapshot.source_open = hls_source.open;
+    network_snapshot.transport_connected = hls_source.transport_connected;
+    network_snapshot.waiting_for_data = hls_source.waiting_for_data;
+    network_snapshot.reconnecting = hls_source.reconnecting;
+    network_snapshot.eof = hls_source.eof;
+    network_snapshot.available_bytes = hls_source.available_bytes;
+    network_snapshot.cached_bytes = hls_source.available_bytes;
+    network_snapshot.buffer_capacity_bytes = hls_source.buffer_capacity_bytes;
+    network_snapshot.last_data_ms = hls_source.last_data_ms;
+    network_snapshot.bitrate_kbps = hls_source.bitrate_kbps;
+    network_snapshot.sample_rate = hls_source.sample_rate;
+    network_snapshot.channels = hls_source.channels;
+  } else if (flac_context) {
     network_snapshot.source_open = flac_source.open;
     network_snapshot.transport_connected = flac_source.transport_connected;
     network_snapshot.waiting_for_data = flac_source.waiting_for_data;
@@ -456,11 +478,12 @@ static void audio_task_publish_state()
   // 只有网络请求仍处于生命周期内时才发布当前网络解码器错误。
   const bool network_context =
       s_task_network_start_phase != AudioNetworkStartPhase::Idle ||
-      mp3_source.open || flac_source.open || mp3_active || flac_active;
+      mp3_source.open || flac_source.open || hls_source.open ||
+      mp3_active || flac_active || hls_active;
 
-  const char* decoder_error = flac_context
-      ? audio_flac_get_last_error()
-      : audio_mp3_get_last_error();
+  const char* decoder_error = hls_context
+      ? audio_hls_aac_get_last_error()
+      : (flac_context ? audio_flac_get_last_error() : audio_mp3_get_last_error());
   const char* error = s_task_network_error[0]
       ? s_task_network_error
       : (network_context ? decoder_error : nullptr);
@@ -539,6 +562,27 @@ bool audio_service_get_network_state(AudioNetworkStateSnapshot* out_snapshot)
     out_snapshot->reconnect_attempt_count = flac_source.reconnect_attempt_count;
     out_snapshot->reconnect_success_count = flac_source.reconnect_success_count;
     out_snapshot->last_data_ms = flac_source.last_data_ms;
+  }
+
+  AudioHlsAacSnapshot hls_source{};
+  if (audio_hls_aac_get_snapshot(&hls_source) &&
+      (hls_source.open || hls_source.reconnecting)) {
+    out_snapshot->source_open = hls_source.open;
+    out_snapshot->transport_connected = hls_source.transport_connected;
+    out_snapshot->waiting_for_data = hls_source.waiting_for_data;
+    out_snapshot->reconnecting = hls_source.reconnecting;
+    out_snapshot->eof = hls_source.eof;
+    out_snapshot->available_bytes = hls_source.available_bytes;
+    out_snapshot->cached_bytes = hls_source.available_bytes;
+    out_snapshot->buffer_capacity_bytes = hls_source.buffer_capacity_bytes;
+    out_snapshot->last_data_ms = hls_source.last_data_ms;
+    out_snapshot->bitrate_kbps = hls_source.bitrate_kbps;
+    out_snapshot->sample_rate = hls_source.sample_rate;
+    out_snapshot->channels = hls_source.channels;
+    if (hls_source.error[0]) {
+      strncpy(out_snapshot->error, hls_source.error, sizeof(out_snapshot->error) - 1U);
+      out_snapshot->error[sizeof(out_snapshot->error) - 1U] = 0;
+    }
   }
 
   return true;
@@ -887,7 +931,8 @@ static void audio_task_entry(void*){
              (unsigned long)cmd.request_id);
       } else if (cmd.type == CMD_PLAY ||
                  cmd.type == CMD_PLAY_STREAM_MP3 ||
-                 cmd.type == CMD_PLAY_STREAM_FLAC) {
+                 cmd.type == CMD_PLAY_STREAM_FLAC ||
+                 cmd.type == CMD_PLAY_STREAM_HLS_AAC) {
         const uint32_t t_cmd = millis();
         audio_task_advance_playback_revision();
         audio_task_publish_state();
@@ -911,13 +956,17 @@ static void audio_task_entry(void*){
         bool ok = false;
         const bool is_network_mp3 = cmd.type == CMD_PLAY_STREAM_MP3;
         const bool is_network_flac = cmd.type == CMD_PLAY_STREAM_FLAC;
-        if (is_network_mp3 || is_network_flac) {
-          // 认证与 URL 一起通过请求队列交给 AudioTask，探测、Range seek、重连复用同一凭据。
-          audio_mp3_audiotools_source_set_auth(cmd.stream_username, cmd.stream_password);
-          audio_http_range_source_set_auth(cmd.stream_username, cmd.stream_password);
+        const bool is_network_hls_aac = cmd.type == CMD_PLAY_STREAM_HLS_AAC;
+        if (is_network_mp3 || is_network_flac || is_network_hls_aac) {
+          // MP3/FLAC WebDAV 认证由 AudioTask 设置；HLS 使用自身的 HTTP(S) 会话。
+          if (!is_network_hls_aac) {
+            audio_mp3_audiotools_source_set_auth(cmd.stream_username, cmd.stream_password);
+            audio_http_range_source_set_auth(cmd.stream_username, cmd.stream_password);
+          }
           s_task_network_codec = is_network_flac
               ? AudioNetworkCodecKind::Flac
-              : AudioNetworkCodecKind::Mp3;
+              : (is_network_hls_aac ? AudioNetworkCodecKind::HlsAac
+                                    : AudioNetworkCodecKind::Mp3);
           if (!audio_mp3_audiotools_source_operation_is_current(cmd.network_operation_id)) {
             audio_task_set_network_start_state(cmd.request_id,
                                                AudioNetworkStartPhase::Cancelled,
@@ -926,7 +975,9 @@ static void audio_task_entry(void*){
             audio_task_set_network_start_state(cmd.request_id, AudioNetworkStartPhase::Connecting);
             audio_task_publish_state();
 
-            if (is_network_flac) {
+            if (is_network_hls_aac) {
+              ok = audio_play_stream_hls_aac(cmd_path, cmd.network_operation_id);
+            } else if (is_network_flac) {
               ok = audio_play_stream_flac(cmd_path, cmd.network_operation_id);
             } else {
               uint32_t start_offset = cmd.stream_start_offset;
@@ -967,9 +1018,10 @@ static void audio_task_entry(void*){
                                                  AudioNetworkStartPhase::Failed,
                                                  "wifi_disconnected");
             } else {
-              const char* start_error = is_network_flac
-                  ? audio_flac_get_last_error()
-                  : audio_mp3_get_last_error();
+              const char* start_error = is_network_hls_aac
+                  ? audio_hls_aac_get_last_error()
+                  : (is_network_flac ? audio_flac_get_last_error()
+                                     : audio_mp3_get_last_error());
               audio_task_set_network_start_state(cmd.request_id,
                                                  AudioNetworkStartPhase::Failed,
                                                  (start_error && *start_error)
@@ -1009,9 +1061,11 @@ static void audio_task_entry(void*){
           s_task_last_fade_gain = 0.0f;
         }
 
-        const char* command_label = cmd.type == CMD_PLAY_STREAM_MP3
-            ? "play_stream_mp3"
-            : (cmd.type == CMD_PLAY_STREAM_FLAC ? "play_stream_flac" : "play");
+        const char* command_label = cmd.type == CMD_PLAY_STREAM_HLS_AAC
+            ? "play_stream_hls_aac"
+            : (cmd.type == CMD_PLAY_STREAM_MP3
+                ? "play_stream_mp3"
+                : (cmd.type == CMD_PLAY_STREAM_FLAC ? "play_stream_flac" : "play"));
         LOGD("[音频] 服务命令 %s 耗时=%lums 成功=%d 请求=%lu",
              command_label,
              (unsigned long)(t_done - t_cmd),
@@ -1307,7 +1361,8 @@ static void audio_task_entry(void*){
       // IDLE0 长期得不到运行而触发 task_wdt。本地文件保持轻量 yield。
       const bool network_audio_active =
           (audio_mp3_is_active() && audio_mp3_is_stream_source()) ||
-          (audio_flac_is_active() && audio_flac_is_network_source());
+          (audio_flac_is_active() && audio_flac_is_network_source()) ||
+          audio_hls_aac_is_active();
       if (network_audio_active) {
         vTaskDelay(1);
       } else {
@@ -1365,6 +1420,7 @@ static uint32_t audio_request_timeout_ms(AudioCmdType type)
     case CMD_PLAY_STREAM_MP3:
       return 12000;
     case CMD_PLAY_STREAM_FLAC:
+    case CMD_PLAY_STREAM_HLS_AAC:
       return 20000;
     case CMD_SEEK_MS:
       // NAS FLAC seek 可能遇到 Range 重连，同步调用预留足够等待时间。
@@ -1529,6 +1585,16 @@ bool audio_service_play_stream_flac_async(const char* url, uint32_t* out_request
 {
   return audio_service_queue_stream_request(url,
                                             CMD_PLAY_STREAM_FLAC,
+                                            0,
+                                            false,
+                                            false,
+                                            out_request_id);
+}
+
+bool audio_service_play_stream_hls_async(const char* url, uint32_t* out_request_id)
+{
+  return audio_service_queue_stream_request(url,
+                                            CMD_PLAY_STREAM_HLS_AAC,
                                             0,
                                             false,
                                             false,

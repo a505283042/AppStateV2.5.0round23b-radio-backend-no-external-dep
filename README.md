@@ -2,7 +2,7 @@
 
 基于 **ESP32-S3 + OPI PSRAM** 的独立音乐播放器固件，面向圆屏桌面播放器与定制 PCB 场景开发。
 
-当前文档对应持续维护基线 **Round 59**。项目集成本地音乐、HTTP 网络电台、NAS/HTTP 网络曲库、圆屏 UI、Web 控制、NFC、蓝牙发射、电池管理、RTC 闹钟、睡眠关机、TF 卡配置中心、霍尔/电磁铁摆臂联动和运行时诊断等功能。
+当前文档对应持续维护基线 **Round 59**。项目集成本地音乐、HTTP MP3 与 HLS/AAC 网络电台、NAS/HTTP 网络曲库、圆屏 UI、Web 控制、NFC、蓝牙发射、电池管理、RTC 闹钟、睡眠关机、TF 卡配置中心、霍尔/电磁铁摆臂联动和运行时诊断等功能。
 
 > 本文档按当前维护代码更新。硬件接线、功能状态、配置路径和控制语义均以源码为准，不再沿用旧版 README 中的独立按键、旧 PCB 引脚表或“电磁铁盲目翻转”逻辑。
 
@@ -14,6 +14,7 @@
 
 - 本地 MP3、FLAC 播放
 - HTTP MP3 网络电台
+- HLS/M3U8 AAC 网络电台（AAC-ADTS、MPEG-TS/AAC）
 - NAS/HTTP MP3 文件播放
 - NAS/HTTP FLAC Range 播放
 - 本地与网络歌曲进度显示、拖动和长按快进/快退
@@ -84,7 +85,6 @@
 
 当前代码未提供或不应视为稳定能力的功能：
 
-- HLS / M3U8 解码
 - SMB / NFS 协议直连
 - ESP32 直接扫描 NAS 文件系统
 - HTTPS 网络 FLAC；当前 HTTP Range 音源仅支持 `http://`
@@ -220,6 +220,7 @@ AudioTask
 ├─ audio_mp3：MP3 解码主线
 ├─ audio_flac：本地与网络 FLAC
 ├─ audio_radio_backend：网络电台
+├─ audio_hls_aac：HLS/M3U8 分片预取与 AAC/TS 解码
 ├─ audio_http_range_source：网络 FLAC 预取与 Range 读取
 ├─ audio_i2s：I2S 输出
 └─ audio_output_route：耳机、功放、蓝牙发射路由
@@ -334,7 +335,7 @@ Presentation
 
 音频、歌词和封面读取均应通过项目存储封装，避免绕过 SD 互斥锁。
 
-### HTTP MP3 电台
+### 网络电台（HTTP MP3 / HLS AAC）
 
 电台列表来自：
 
@@ -355,9 +356,10 @@ name|url|format|region|logo
 
 ```text
 Music Radio|http://192.168.1.10:8000/live.mp3|mp3|Local|/System/assets/radio/radio_00.jpg
+Ximalaya Music|https://live.ximalaya.com/radio-first-page-app/live/966/64.m3u8|hls_aac|网络电台|
 ```
 
-`format` 字段可以保留扩展信息，但当前稳定播放主线是 HTTP MP3，不支持 HLS/M3U8。
+`format` 为 `mp3` 时走 HTTP MP3 流；为 `hls_aac` 时走 HLS/AAC 后端，URL 以 `.m3u8` 结尾时也会自动识别。当前支持直播 M3U8、AAC-ADTS 分片及 MPEG-TS/AAC；加密 HLS、fMP4 和 BYTERANGE 分片暂不支持。HLS 使用 PSRAM 环形缓冲，并在起播前预缓存约 96 KB 数据；分片先完整下载校验，再写入解码缓冲，避免断流时把半个分片混入连续音频。
 
 电台列表可以从 Web 配置中心新建、编辑、排序和删除。读取旧文件时支持 UTF-8 BOM、注释行和旧版字段数量；个别不兼容行会被跳过并显示行号，不会让整个列表加载失败。台标可以使用远程 HTTP/HTTPS URL，或使用 `/System/assets/radio/` 下的本地文件。
 

@@ -34,7 +34,7 @@
 // 以下数值必须与各任务创建处保持一致。运行时监控只读取任务栈水位，不持有任务句柄。
 static constexpr uint32_t kAudioTaskStackBytes = 10240;
 static constexpr uint32_t kUiTaskStackBytes = 4096;
-static constexpr uint32_t kLoopTaskStackBytes = 8192; // 与 platformio.ini 的 ARDUINO_LOOP_STACK_SIZE 保持一致
+static constexpr uint32_t kLoopTaskStackBytes = 10240; // 与 platformio.ini 的 ARDUINO_LOOP_STACK_SIZE 保持一致
 static constexpr uint32_t kNetCoverTaskStackBytes = 12288;
 static constexpr uint32_t kFlacNetTaskStackBytes = 8192;
 static constexpr uint32_t kRescanTaskStackBytes = 8192;
