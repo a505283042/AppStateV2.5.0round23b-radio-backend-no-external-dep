@@ -661,6 +661,10 @@ const char* value_battery_state()
         return "未知";
     }
 
+    if (board_hw_battery_power_state(bat) == BatteryPowerState::Charged) {
+        return "满电";
+    }
+
     const uint16_t percent =
         s_bq_diag_cache_ok && s_bq_diag_cache.soc_valid
             ? s_bq_diag_cache.soc_percent
@@ -704,7 +708,12 @@ const char* value_charge_state()
         return "充电中";
     }
 
-    // STAT 稳定高无法区分充电完成、充电禁用或休眠，不能直接标成满电。
+    // STAT 稳定高时，若 SOC 接近满则按充电芯片已判满显示；否则保留模糊状态。
+    const BatteryUiStatus& bat = battery_menu_sample();
+    if (chg.stat_raw_high &&
+        board_hw_battery_power_state(bat) == BatteryPowerState::Charged) {
+        return "已充满";
+    }
     return "完成/禁用/休眠";
 }
 

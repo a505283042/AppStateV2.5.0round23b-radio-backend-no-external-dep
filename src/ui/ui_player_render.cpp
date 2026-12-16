@@ -1272,17 +1272,22 @@ void ui_draw_battery_footer(LGFX_Sprite* dst)
         percent = 100;
     }
 
+    const BatteryPowerState power_state = board_hw_battery_power_state(bat);
     const bool plugged = bat.external_power_good;
     const bool charging = bat.charging;
     const bool low = !plugged && percent <= 15;
     const bool critical = !plugged && percent <= 5;
 
     uint16_t color = TFT_LIGHTGREY;
-    if (charging) {
+    if (power_state == BatteryPowerState::Charging) {
         // 正在充电时用黄色，配合闪电图标更直观。
         color = TFT_YELLOW;
+    } else if (power_state == BatteryPowerState::ChargeSuspended) {
+        // STAT 1Hz 闪烁表示充电暂停/故障，需与普通外接电源区分。
+        color = TFT_ORANGE;
+    } else if (power_state == BatteryPowerState::Charged) {
+        color = TFT_GREEN;
     } else if (plugged) {
-        // 已接外部电源但不在充电，例如满电或充电芯片停止充电。
         color = TFT_CYAN;
     } else if (critical) {
         color = TFT_RED;
@@ -1314,16 +1319,32 @@ void ui_draw_battery_footer(LGFX_Sprite* dst)
     }
 
     // 正常电量时尽量少占空间：只显示小图标。
-    // 接电、充电、低电或 30% 以下时，才显示百分比。
-    const bool show_percent = plugged || charging || low || percent <= 30;
+    // 接电、充电、低电或 30% 以下时，才显示文字。
+    const bool show_text = plugged || charging || low || percent <= 30;
 
     static constexpr int Y = 220;
     // 电池图标约 18px，闪电约 5px，中间 1px 间隔。
     // ICON_W 包含：电池 + 闪电 + 1px 余量。
     static constexpr int ICON_W = 24;
-    static constexpr int TEXT_W = 28;
+    static constexpr int PERCENT_W = 28;
     static constexpr int GAP = 1;
-    const int total_w = show_percent ? (ICON_W + GAP + TEXT_W) : ICON_W;
+
+    char percent_text[8];
+    snprintf(percent_text, sizeof(percent_text), "%u%%", static_cast<unsigned>(percent));
+    const char* state_text = percent_text;
+    if (power_state == BatteryPowerState::ChargeSuspended) {
+        state_text = "充电暂停";
+    } else if (power_state == BatteryPowerState::Charged) {
+        state_text = "已充满";
+    }
+
+    dst->setFont(&g_font_cjk);
+    dst->setTextSize(1);
+    dst->setTextWrap(false);
+    const bool cjk_state = power_state == BatteryPowerState::ChargeSuspended ||
+                           power_state == BatteryPowerState::Charged;
+    const int text_w = cjk_state ? dst->textWidth(state_text) : PERCENT_W;
+    const int total_w = show_text ? (ICON_W + GAP + text_w) : ICON_W;
     const int x = (240 - total_w) / 2;
 
     draw_tiny_battery_icon(dst,
@@ -1334,19 +1355,13 @@ void ui_draw_battery_footer(LGFX_Sprite* dst)
                            charging,
                            color);
 
-    if (!show_percent) {
+    if (!show_text) {
         return;
     }
 
-    char text[8];
-    snprintf(text, sizeof(text), "%u%%", static_cast<unsigned>(percent));
-
-    dst->setFont(&g_font_cjk);
-    dst->setTextSize(1);
-    dst->setTextWrap(false);
     dst->setTextColor(color);
     dst->setTextDatum(middle_left);
-    dst->drawString(text, x + ICON_W + GAP, Y + 4);
+    dst->drawString(state_text, x + ICON_W + GAP, Y + 4);
     dst->setTextDatum(top_left);
 }
 

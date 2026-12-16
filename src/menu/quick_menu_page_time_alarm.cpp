@@ -180,16 +180,6 @@ static const char* value_action()
     return app_alarm_action_label(draft().action);
 }
 
-static bool action_cycle_action()
-{
-    AppAlarmConfig& cfg = draft();
-    cfg.action = (cfg.action == AppAlarmAction::RESUME_LAST)
-        ? AppAlarmAction::WAKE_ONLY
-        : AppAlarmAction::RESUME_LAST;
-    mark_draft_dirty();
-    return true;
-}
-
 static const char* value_volume()
 {
     static char buf[8];
@@ -323,7 +313,7 @@ const QuickMenuItem ALARM_SETTINGS_ITEMS[] = {
     {"闹钟时间", QuickMenuItemType::SubPage, QuickMenuPage::AlarmTime, "", value_alarm_time, nullptr, true, false},
     {"重复模式", QuickMenuItemType::Toggle, QuickMenuPage::AlarmSettings, "", value_repeat_mode, action_cycle_repeat_mode, true, false},
     {"每周选择", QuickMenuItemType::SubPage, QuickMenuPage::AlarmWeekday, "", value_weekday_text, nullptr, true, false},
-    {"响铃动作", QuickMenuItemType::Toggle, QuickMenuPage::AlarmSettings, "", value_action, action_cycle_action, true, false},
+    {"响铃动作", QuickMenuItemType::Status, QuickMenuPage::AlarmSettings, "", value_action, nullptr, true, false},
     {"闹钟音量", QuickMenuItemType::Toggle, QuickMenuPage::AlarmSettings, "", value_volume, action_cycle_volume, true, false},
     {"保存启用", QuickMenuItemType::Action, QuickMenuPage::AlarmSettings, "", nullptr, action_save_enable, true, false},
     {"关闭闹钟", QuickMenuItemType::Action, QuickMenuPage::AlarmSettings, "", nullptr, action_disable_alarm, true, false},

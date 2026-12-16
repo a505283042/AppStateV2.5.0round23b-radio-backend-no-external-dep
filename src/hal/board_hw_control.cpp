@@ -48,6 +48,8 @@ static constexpr uint32_t BATTERY_SHUTDOWN_VOLTAGE_MV = 3400;
 static constexpr uint32_t BATTERY_GPOUT_CONFIRM_VOLTAGE_MV = 3600;
 static constexpr uint8_t BATTERY_SHUTDOWN_CONFIRM_COUNT = 2;
 static constexpr uint32_t BATTERY_SHUTDOWN_CHECK_INTERVAL_MS = 5000;
+// STAT 稳定高且 SOC 接近满时，按充电芯片已判满显示；兼容电量计存在少量标定偏差（如停在 89%）。
+static constexpr uint8_t BATTERY_CHARGED_DISPLAY_SOC_PERCENT = 85;
 
 static BatteryUiStatus s_battery_ui_status{};
 static uint32_t s_battery_shutdown_last_check_ms = 0;
@@ -696,6 +698,8 @@ static void board_hw_update_battery_status_cache()
     if (chg.valid) {
         out.external_power_good = chg.external_power_good;
         out.charging = chg.charging;
+        out.stat_blinking = chg.stat_blinking;
+        out.stat_raw_high = chg.stat_raw_high;
     }
 
     // 充电器数字状态可以独立更新；但电量计核心读取失败时，不能把旧电量数据伪装成新采样。
@@ -756,6 +760,8 @@ void board_hw_battery_status_tick()
             s_battery_ui_status.charging != chg.charging;
         s_battery_ui_status.external_power_good = chg.external_power_good;
         s_battery_ui_status.charging = chg.charging;
+        s_battery_ui_status.stat_blinking = chg.stat_blinking;
+        s_battery_ui_status.stat_raw_high = chg.stat_raw_high;
         if (power_state_changed) {
             board_hw_battery_estimate_notify_load_change();
         }
@@ -886,6 +892,40 @@ void board_hw_battery_status_tick()
 BatteryUiStatus board_hw_get_battery_status_cached()
 {
     return s_battery_ui_status;
+}
+
+BatteryPowerState board_hw_battery_power_state(const BatteryUiStatus& status)
+{
+    if (!status.valid) {
+        return BatteryPowerState::Unknown;
+    }
+    if (status.charging) {
+        return BatteryPowerState::Charging;
+    }
+    if (!status.external_power_good) {
+        return BatteryPowerState::Discharging;
+    }
+    if (status.stat_blinking) {
+        return BatteryPowerState::ChargeSuspended;
+    }
+    if (status.stat_raw_high &&
+        status.percent >= BATTERY_CHARGED_DISPLAY_SOC_PERCENT) {
+        return BatteryPowerState::Charged;
+    }
+    return BatteryPowerState::ExternalPower;
+}
+
+const char* board_hw_battery_power_state_label(BatteryPowerState state)
+{
+    switch (state) {
+        case BatteryPowerState::Charging: return "充电中";
+        case BatteryPowerState::ChargeSuspended: return "充电暂停/故障";
+        case BatteryPowerState::Charged: return "已充满";
+        case BatteryPowerState::ExternalPower: return "外接电源";
+        case BatteryPowerState::Discharging: return "电池供电";
+        case BatteryPowerState::Unknown:
+        default: return "未知";
+    }
 }
 
 const char* board_hw_battery_runtime_state_label(BatteryRuntimeEstimateState state)

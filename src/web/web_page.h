@@ -862,6 +862,8 @@ function formatBatteryRuntime(b){
 function batteryPowerStateLabel(b){
   if(!b || !b.valid) return '电量计未就绪';
   if(b.power_state === 'charging') return '充电中';
+  if(b.power_state === 'charge_suspended') return '充电暂停/故障';
+  if(b.power_state === 'charged') return '已充满';
   if(b.power_state === 'external_power') return '外接电源';
   return '电池供电';
 }
@@ -1754,7 +1756,6 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
       <div class="row"><label>动作</label>
         <select id="alarmAction">
           <option value="resume_last">恢复上次播放</option>
-          <option value="wake_only">只开机</option>
         </select>
       </div>
       <div class="row"><label>音量</label><input id="alarmVolume" type="number" min="0" max="100" step="1"></div>
@@ -3529,6 +3530,8 @@ function diagFormatRuntime(b){
 function diagPowerLabel(b){
   if(!b || !b.valid) return '不可用';
   if(b.power_state === 'charging') return '充电中';
+  if(b.power_state === 'charge_suspended') return '充电暂停/故障';
+  if(b.power_state === 'charged') return '已充满';
   if(b.power_state === 'external_power') return '外接电源';
   return '电池供电';
 }
@@ -3549,7 +3552,10 @@ function renderSystemDiagnostics(j){
   diagSetText('diagBatteryElectrical', b.valid
     ? `${formatDiagVoltage(b.voltage_mv)} / ${formatDiagCurrent(b.current_ma)}`
     : '-');
-  diagSetText('diagBatteryPower', `${diagPowerLabel(b)} · BQ ${b.bq_ready ? 'OK' : 'ERR'}`);
+  const statLabel = b.external_power_good
+    ? (b.stat_blinking ? 'STAT闪烁' : (b.stat_raw_high ? 'STAT稳定高' : 'STAT稳定低'))
+    : 'STAT-';
+  diagSetText('diagBatteryPower', `${diagPowerLabel(b)} · ${statLabel} · BQ ${b.bq_ready ? 'OK' : 'ERR'}`);
   diagSetText('diagBatteryRuntime', diagFormatRuntime(b));
   const remaining = Number(b.remaining_capacity_mah) || 0;
   const capacity = Number(b.full_charge_capacity_mah) || Number(b.design_capacity_mah) || 0;

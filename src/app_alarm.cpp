@@ -128,6 +128,8 @@ static bool rtc_read_valid_time(Pcf85063DateTime& out)
 
 static AppAlarmConfig normalize_config(AppAlarmConfig cfg)
 {
+    // 闹钟开机统一恢复上次播放，旧配置中的“只开机”在加载/保存时自动迁移。
+    cfg.action = AppAlarmAction::RESUME_LAST;
     cfg.weekday_mask &= APP_ALARM_WEEKDAY_ALL;
     switch (cfg.repeat_mode) {
         case AppAlarmRepeatMode::DAILY:
@@ -546,14 +548,9 @@ uint8_t app_alarm_wakeup_volume()
     return s_wakeup_volume > 100 ? 100 : s_wakeup_volume;
 }
 
-bool app_alarm_should_block_player_boot_autoplay()
-{
-    return s_wakeup_pending && s_wakeup_action == AppAlarmAction::WAKE_ONLY;
-}
-
 bool app_alarm_should_auto_resume_last()
 {
-    return s_wakeup_pending && s_wakeup_action == AppAlarmAction::RESUME_LAST;
+    return s_wakeup_pending;
 }
 
 void app_alarm_mark_wakeup_handled(const char* reason)

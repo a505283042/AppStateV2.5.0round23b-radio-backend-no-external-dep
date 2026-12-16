@@ -145,18 +145,6 @@ static void player_mark_alarm_wakeup_handled(const char* reason)
     app_alarm_mark_wakeup_handled(reason);
 }
 
-static bool player_handle_alarm_wake_only_boot()
-{
-    if (!app_alarm_should_block_player_boot_autoplay()) {
-        return false;
-    }
-
-    // 闹钟开机只保留一个弹窗提示，避免“整页提示 + 弹窗”重复。
-    ui_show_alarm_wakeup_popup("闹钟已唤醒", "只开机，不播放");
-    player_mark_alarm_wakeup_handled("只开机");
-    return true;
-}
-
 static bool player_boot_play_local_snapshot()
 {
     const bool alarm_resume = app_alarm_should_auto_resume_last();
@@ -282,9 +270,70 @@ static bool player_boot_restore_network_source(PlayerSnapshotSource source)
     return ok;
 }
 
+static bool player_boot_fallback_to_local_snapshot(const char* reason)
+{
+    const int track_count = (int)storage_catalog_v3_track_count();
+    if (track_count <= 0 || !storage_catalog_v3_ready()) {
+        LOGW("[启动恢复] 网络恢复失败，无法回退本地：本地曲库未就绪");
+        return false;
+    }
+
+    if (!player_snapshot_apply_local_context()) {
+        LOGW("[启动恢复] 网络恢复失败，无法回退本地：没有可用的本地快照");
+        return false;
+    }
+
+    const int target = player_snapshot_local_track_index();
+    if (target < 0 || target >= track_count) {
+        LOGW("[启动恢复] 网络恢复失败，本地快照曲目已不存在：索引=%d 总数=%d",
+             target,
+             track_count);
+        return false;
+    }
+
+    const bool alarm_resume = app_alarm_should_auto_resume_last();
+    if (!alarm_resume && !player_snapshot_local_should_resume()) {
+        // 本地快照本身处于暂停状态：只恢复本地曲目界面，不自动起播。
+        if (!player_prepare_local_track_ui(target)) {
+            LOGE("[启动恢复] 回退本地快照界面失败：索引=%d", target);
+            return false;
+        }
+        LOGI("[启动恢复] 网络恢复失败，已回退本地快照（保持暂停）：索引=%d 原因=%s",
+             target,
+             reason ? reason : "未知");
+        return true;
+    }
+
+    if (alarm_resume) {
+        player_begin_alarm_wakeup_volume_ramp();
+        ui_show_alarm_wakeup_popup("闹钟已响", "网络不可用，回退上次本地播放");
+    }
+
+    const bool ok = player_play_idx_v3((uint32_t)target, true, true);
+    if (!ok) {
+        if (alarm_resume) {
+            player_cancel_alarm_wakeup_volume_ramp("本地快照回退起播失败");
+        }
+        LOGE("[启动恢复] 网络恢复失败，回退本地快照起播失败：索引=%d", target);
+        return false;
+    }
+
+    if (alarm_resume) {
+        player_mark_alarm_wakeup_handled("网络不可用，回退上次本地播放");
+    }
+    LOGI("[启动恢复] 网络恢复失败，已回退本地快照：索引=%d 原因=%s",
+         target,
+         reason ? reason : "未知");
+    return true;
+}
+
 static void player_boot_network_restore_failed(const char* reason)
 {
     const char* detail = reason && reason[0] ? reason : "无法恢复上次网络播放";
+    if (player_boot_fallback_to_local_snapshot(detail)) {
+        return;
+    }
+
     player_control_mark_user_paused();
     if (app_alarm_should_auto_resume_last()) {
         ui_show_alarm_wakeup_popup("闹钟已响", detail);
@@ -1081,10 +1130,6 @@ void player_state_run(void)
         player_list_select_init_once();
         player_control_init_once();
         player_list_select_reset();
-
-        if (player_handle_alarm_wake_only_boot()) {
-            return;
-        }
 
         LOGD("[扫描] 专辑=%d 歌曲=%d",
              (int)storage_catalog_v3_album_count(),

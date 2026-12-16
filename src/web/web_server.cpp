@@ -4867,10 +4867,15 @@ static uint32_t web_task_stack_free_bytes(TaskHandle_t handle)
 
 static const char* web_battery_power_state_key(const BatteryUiStatus& battery)
 {
-  if (!battery.valid) return "unavailable";
-  if (battery.charging) return "charging";
-  if (battery.external_power_good) return "external_power";
-  return "discharging";
+  switch (board_hw_battery_power_state(battery)) {
+    case BatteryPowerState::Charging: return "charging";
+    case BatteryPowerState::ChargeSuspended: return "charge_suspended";
+    case BatteryPowerState::Charged: return "charged";
+    case BatteryPowerState::ExternalPower: return "external_power";
+    case BatteryPowerState::Discharging: return "discharging";
+    case BatteryPowerState::Unknown:
+    default: return "unavailable";
+  }
 }
 
 static void web_append_battery_diagnostics_json(String& json,
@@ -4898,6 +4903,10 @@ static void web_append_battery_diagnostics_json(String& json,
   json += battery.charging ? "true" : "false";
   json += ",\"external_power_good\":";
   json += battery.external_power_good ? "true" : "false";
+  json += ",\"stat_blinking\":";
+  json += battery.stat_blinking ? "true" : "false";
+  json += ",\"stat_raw_high\":";
+  json += battery.stat_raw_high ? "true" : "false";
   json += ",\"power_state\":\"";
   json += web_battery_power_state_key(battery);
   json += "\"";

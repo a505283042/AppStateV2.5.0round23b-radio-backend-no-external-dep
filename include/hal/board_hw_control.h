@@ -58,6 +58,15 @@ struct ChargerStatus {
     uint32_t updated_ms = 0;
 };
 
+enum class BatteryPowerState : uint8_t {
+    Unknown = 0,
+    Discharging,
+    Charging,
+    ChargeSuspended,
+    Charged,
+    ExternalPower,
+};
+
 enum class BatteryRuntimeEstimateState : uint8_t {
     Unavailable = 0,
     Charging,
@@ -91,6 +100,8 @@ struct BatteryUiStatus {
 
     bool external_power_good = false;
     bool charging = false;
+    bool stat_blinking = false;
+    bool stat_raw_high = true;
 
     BatteryRuntimeEstimateState runtime_estimate_state =
         BatteryRuntimeEstimateState::Unavailable;
@@ -101,6 +112,9 @@ struct BatteryUiStatus {
 
     uint32_t updated_ms = 0;
 };
+
+BatteryPowerState board_hw_battery_power_state(const BatteryUiStatus& status);
+const char* board_hw_battery_power_state_label(BatteryPowerState state);
 
 // 主循环高频维护：处理 I2C 总线恢复和 MCP23017 重新初始化。
 void board_hw_i2c_service();

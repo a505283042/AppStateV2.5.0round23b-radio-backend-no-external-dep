@@ -7,8 +7,8 @@
  * @brief 收音机闹钟到点后的动作。
  */
 enum class AppAlarmAction : uint8_t {
-    WAKE_ONLY = 0,     // 只开机，不自动播放
-    RESUME_LAST = 1,   // 后续用于恢复上次播放
+    WAKE_ONLY = 0,     // 兼容旧配置：加载/保存时统一归一化为恢复上次播放
+    RESUME_LAST = 1,   // 恢复上次播放（网络失败时回退本地快照）
 };
 
 /**
@@ -87,10 +87,7 @@ AppAlarmAction app_alarm_wakeup_action();
 /** @brief 本次闹钟开机使用的目标音量。 */
 uint8_t app_alarm_wakeup_volume();
 
-/** @brief 闹钟动作是否要求阻止播放器开机自动播放。 */
-bool app_alarm_should_block_player_boot_autoplay();
-
-/** @brief 闹钟动作是否要求恢复上次播放。 */
+/** @brief 闹钟开机是否恢复上次播放（所有闹钟动作统一恢复）。 */
 bool app_alarm_should_auto_resume_last();
 
 /** @brief 播放器完成闹钟开机动作后调用，避免重复执行。 */
