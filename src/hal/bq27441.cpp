@@ -37,6 +37,7 @@ constexpr uint8_t STATE_OFF_DESIGN_CAPACITY = 10;
 constexpr uint8_t STATE_OFF_DESIGN_ENERGY = 12;
 constexpr uint8_t STATE_OFF_TERMINATE_VOLTAGE = 16;
 constexpr uint8_t STATE_OFF_TAPER_RATE = 27;
+constexpr uint8_t STATE_OFF_TAPER_VOLTAGE = 29;
 
 constexpr uint8_t DISCHARGE_OFF_SOC1_SET = 0;
 constexpr uint8_t DISCHARGE_OFF_SOC1_CLEAR = 1;
@@ -519,6 +520,28 @@ uint8_t checksum_block(const uint8_t block[32])
     return 0xFF - (uint8_t)(sum & 0xFF);
 }
 
+bool read_extended_block_locked(uint8_t class_id, uint8_t block_index, uint8_t out[32])
+{
+    if (!out) return false;
+
+    if (!write_byte_locked(BQ27441_ADDR, EXT_BLOCK_CONTROL, 0x00)) return false;
+    delay(1);
+    if (!write_byte_locked(BQ27441_ADDR, EXT_DATA_CLASS, class_id)) return false;
+    delay(1);
+    if (!write_byte_locked(BQ27441_ADDR, EXT_DATA_BLOCK, block_index)) return false;
+    delay(2);
+    return read_bytes_locked(BQ27441_ADDR, EXT_BLOCK_DATA, out, 32);
+}
+
+bool read_extended_block(uint8_t class_id, uint8_t block_index, uint8_t out[32])
+{
+    if (!out || !i2c_ready_for_bq()) return false;
+    i2c_bus_lock();
+    const bool ok = read_extended_block_locked(class_id, block_index, out);
+    i2c_bus_unlock();
+    return ok;
+}
+
 bool write_extended_data_locked(uint8_t class_id, uint8_t offset, const uint8_t* data, uint8_t len)
 {
     if (!data || len == 0 || len > 32) return false;
@@ -932,6 +955,71 @@ bool bq27441_configure_if_needed(uint16_t flags_hint)
     return configure_design_capacity_data_memory(flags_hint, BqConfigTrigger::Runtime);
 }
 
+bool bq27441_read_diagnostics(Bq27441Diagnostics* out)
+{
+    if (!out) return false;
+    *out = Bq27441Diagnostics{};
+
+    // 诊断接口严格只读：不自动 begin、不进入 CFGUPDATE、不触发重模拟。
+    if (!i2c_ready_for_bq() || !s_ready) return false;
+
+    load_design_capacity_pref_once();
+    out->target_design_capacity_mah = s_target_design_capacity_mah;
+    out->target_terminate_voltage_mv = BQ27441_TERMINATE_VOLTAGE_MV;
+    out->target_taper_rate = taper_rate_for_capacity(s_target_design_capacity_mah);
+    out->config_attempted_this_boot = s_config_attempted_this_boot;
+    out->config_ok_this_boot = s_config_ok_this_boot;
+
+    uint16_t current_raw = 0;
+    out->flags_valid = read_word(CMD_FLAGS, &out->flags);
+    out->voltage_valid = read_word(CMD_VOLTAGE, &out->voltage_mv);
+    out->average_current_valid = read_word(CMD_AVERAGE_CURRENT, &current_raw);
+    if (out->average_current_valid) {
+        out->average_current_ma = static_cast<int16_t>(current_raw);
+    }
+    out->soc_valid = read_word(CMD_STATE_OF_CHARGE, &out->soc_percent);
+    out->remaining_capacity_valid =
+        read_word(CMD_REMAINING_CAPACITY, &out->remaining_capacity_mah);
+    out->full_charge_capacity_valid =
+        read_word(CMD_FULL_CHARGE_CAPACITY, &out->full_charge_capacity_mah);
+    out->design_capacity_valid =
+        read_word(CMD_EXT_DESIGN_CAPACITY, &out->design_capacity_mah);
+
+    if (control_word(CTRL_CONTROL_STATUS, &out->control_status)) {
+        out->control_status_valid = true;
+    }
+    if (read_word(CMD_EXT_OPCONFIG, &out->op_config)) {
+        out->op_config_valid = true;
+    }
+
+    uint8_t state_block[32] = {0};
+    if (read_extended_block(CLASS_STATE, 0, state_block)) {
+        // Data Memory I2 Type values are stored most-significant byte first.
+        out->terminate_voltage_mv =
+            (static_cast<uint16_t>(state_block[STATE_OFF_TERMINATE_VOLTAGE]) << 8) |
+            static_cast<uint16_t>(state_block[STATE_OFF_TERMINATE_VOLTAGE + 1]);
+        out->taper_rate =
+            (static_cast<uint16_t>(state_block[STATE_OFF_TAPER_RATE]) << 8) |
+            static_cast<uint16_t>(state_block[STATE_OFF_TAPER_RATE + 1]);
+        out->taper_voltage_mv =
+            (static_cast<uint16_t>(state_block[STATE_OFF_TAPER_VOLTAGE]) << 8) |
+            static_cast<uint16_t>(state_block[STATE_OFF_TAPER_VOLTAGE + 1]);
+        out->state_data_valid = true;
+    }
+
+    out->valid = out->flags_valid ||
+                 out->voltage_valid ||
+                 out->average_current_valid ||
+                 out->soc_valid ||
+                 out->remaining_capacity_valid ||
+                 out->full_charge_capacity_valid ||
+                 out->design_capacity_valid ||
+                 out->control_status_valid ||
+                 out->op_config_valid ||
+                 out->state_data_valid;
+    return out->valid;
+}
+
 const char* bq27441_flags_to_text(uint16_t flags)
 {
     static char buf[160];
@@ -942,6 +1030,8 @@ const char* bq27441_flags_to_text(uint16_t flags)
         pos += snprintf(buf + pos, sizeof(buf) - pos, "%s", label);
     };
 
+    if (flags_has(flags, BQ27441_FLAG_OT)) add("OT温度告警");
+    if (flags_has(flags, BQ27441_FLAG_UT)) add("UT温度告警");
     if (flags_has(flags, BQ27441_FLAG_FC)) add("满电");
     if (flags_has(flags, BQ27441_FLAG_CHG)) add("充电允许");
     if (flags_has(flags, BQ27441_FLAG_DSG)) add("放电");
@@ -1112,12 +1202,17 @@ bool bq27441_read(Bq27441Sample* out)
         return false;
     };
 
-    (void)read_optional(CMD_REMAINING_CAPACITY, &s.remaining_capacity_mah);
-    (void)read_optional(CMD_FULL_CHARGE_CAPACITY, &s.full_charge_capacity_mah);
-    (void)read_optional(CMD_EXT_DESIGN_CAPACITY, &s.design_capacity_mah);
-    (void)read_optional(CMD_AVERAGE_CURRENT, &current_raw);
+    s.remaining_capacity_valid =
+        read_optional(CMD_REMAINING_CAPACITY, &s.remaining_capacity_mah);
+    s.full_charge_capacity_valid =
+        read_optional(CMD_FULL_CHARGE_CAPACITY, &s.full_charge_capacity_mah);
+    s.design_capacity_valid =
+        read_optional(CMD_EXT_DESIGN_CAPACITY, &s.design_capacity_mah);
+    s.average_current_valid =
+        read_optional(CMD_AVERAGE_CURRENT, &current_raw);
 #if BQ27441_READ_SOH
-    (void)read_optional(CMD_STATE_OF_HEALTH, &s.state_of_health_percent);
+    s.state_of_health_valid =
+        read_optional(CMD_STATE_OF_HEALTH, &s.state_of_health_percent);
 #endif
 
     if (optional_failed_cmd != 0 && warn_due(s_last_read_warn_ms, BQ27441_WARN_INTERVAL_MS)) {
@@ -1126,13 +1221,16 @@ bool bq27441_read(Bq27441Sample* out)
              optional_failed_err);
     }
 
-    if (s.design_capacity_mah != 0) {
+    if (s.design_capacity_valid && s.design_capacity_mah != 0) {
         s_design_capacity_mah = s.design_capacity_mah;
     } else {
+        // 保留最近一次已知设计容量供现有 UI 使用，但 validity 仍表示本次读取是否成功。
         s.design_capacity_mah = s_design_capacity_mah;
     }
 
-    s.average_current_ma = (int16_t)current_raw;
+    s.average_current_ma = s.average_current_valid
+        ? static_cast<int16_t>(current_raw)
+        : 0;
     if (s.soc_percent > 100) s.soc_percent = 100;
     if (s.state_of_health_percent > 100) s.state_of_health_percent = 100;
     s.valid = true;

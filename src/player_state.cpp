@@ -523,13 +523,18 @@ static bool player_play_trackinfo_core(const TrackInfo& t,
 
     const PlayerSourceState before_source = player_source_get();
     if (before_source.type != PlayerSourceType::LOCAL_TRACK) {
-        // 从 NAS/电台切回本地时，先保留 NAS 状态，再恢复本地自己的模式和分组。
+        // 从 NAS/电台切回本地时，先保留原音源状态。
         (void)player_snapshot_capture_current_source();
-        (void)player_snapshot_apply_local_context();
     }
 
-    if (before_source.type == PlayerSourceType::NET_RADIO) {
-        audio_radio_backend_stop();
+    if (before_source.type == PlayerSourceType::NET_RADIO &&
+        !audio_radio_backend_stop()) {
+        LOGW("[播放器] 网络电台尚未完全停止，取消本地切换");
+        return false;
+    }
+
+    if (before_source.type != PlayerSourceType::LOCAL_TRACK) {
+        (void)player_snapshot_apply_local_context();
     }
 
     s_cur = idx_for_state;

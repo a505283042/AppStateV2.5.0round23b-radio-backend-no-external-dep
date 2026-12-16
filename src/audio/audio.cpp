@@ -429,26 +429,28 @@ bool audio_init()
   return audio_i2s_init(PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, 44100);
 }
 
-void audio_stop()
+bool audio_stop()
 {
   const bool was_playing = (g_dec != DEC_NONE);
   if (was_playing) {
     audio_publish_end_state(AudioPlaybackEndReason::Stopped);
   }
 
-  // 切换“网络流 -> 本地文件”时，g_dec 可能已经因为 EOF/断流被置为 DEC_NONE，
-  // 但底层 MP3/FLAC 文件句柄或 HTTP source 仍需要确保关闭。
-  // 这里无条件停止两个解码器，避免残留 source 影响下一首本地播放。
+  // 切换“网络流 -> 本地文件”时，无条件关闭所有解码器和网络 source。
   audio_mp3_stop();
   audio_flac_stop();
-  audio_hls_aac_stop();
+  const bool hls_stopped = audio_hls_aac_stop();
   g_dec = DEC_NONE;
   audio_set_total_ms(0);
+  return hls_stopped;
 }
 
 bool audio_play(const char* path)
 {
-  audio_stop();
+  if (!audio_stop()) {
+    LOGW("[音频] 上一 HLS 网络任务尚未退出，取消新音源启动");
+    return false;
+  }
   audio_clear_end_state_for_new_play();
   audio_reset_play_pos();
   audio_set_total_ms(0); // 首播路径不再同步探测总时长，优先尽快出声。
@@ -500,7 +502,10 @@ bool audio_play(const char* path)
 
 bool audio_play_stream_mp3(const char* url, uint32_t operation_id)
 {
-  audio_stop();
+  if (!audio_stop()) {
+    LOGW("[音频] 上一 HLS 网络任务尚未退出，取消新音源启动");
+    return false;
+  }
   audio_clear_end_state_for_new_play();
   audio_reset_play_pos();
   audio_set_total_ms(0);
@@ -523,7 +528,10 @@ bool audio_play_stream_mp3_from_offset(const char* url, uint32_t start_offset, u
     return audio_play_stream_mp3(url, operation_id);
   }
 
-  audio_stop();
+  if (!audio_stop()) {
+    LOGW("[音频] 上一 HLS 网络任务尚未退出，取消新音源启动");
+    return false;
+  }
   audio_clear_end_state_for_new_play();
   audio_reset_play_pos();
   audio_set_total_ms(0);
@@ -542,7 +550,10 @@ bool audio_play_stream_mp3_from_offset(const char* url, uint32_t start_offset, u
 
 bool audio_play_stream_flac(const char* url, uint32_t operation_id)
 {
-  audio_stop();
+  if (!audio_stop()) {
+    LOGW("[音频] 上一 HLS 网络任务尚未退出，取消新音源启动");
+    return false;
+  }
   audio_clear_end_state_for_new_play();
   audio_reset_play_pos();
   audio_set_total_ms(0);
@@ -559,7 +570,10 @@ bool audio_play_stream_flac(const char* url, uint32_t operation_id)
 
 bool audio_play_stream_hls_aac(const char* url, uint32_t operation_id)
 {
-  audio_stop();
+  if (!audio_stop()) {
+    LOGW("[音频] 上一 HLS 网络任务尚未退出，取消新音源启动");
+    return false;
+  }
   audio_clear_end_state_for_new_play();
   audio_reset_play_pos();
   audio_set_total_ms(0);
@@ -577,7 +591,9 @@ void audio_loop()
     if (!audio_hls_aac_loop()) {
       const AudioPlaybackEndReason reason = audio_hls_aac_get_end_reason();
       g_dec = DEC_NONE;
-      audio_hls_aac_stop();
+      if (!audio_hls_aac_stop()) {
+        LOGW("[音频] HLS 自然结束后网络任务尚未完全退出");
+      }
       audio_publish_end_state(reason);
     }
     return;

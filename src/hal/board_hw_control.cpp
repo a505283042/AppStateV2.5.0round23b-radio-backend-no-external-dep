@@ -29,6 +29,10 @@ static constexpr uint32_t BATTERY_RUNTIME_SETTLE_MS = 30UL * 1000UL;
 static constexpr uint32_t BATTERY_SAMPLE_AFTER_LOAD_CHANGE_DELAY_MS = 3000;
 // 蓝牙发射时如果 BQ27441 持续地址 NACK，无法取得实时电流。
 // 使用最后有效容量和可校准的整机发射电流继续估算，避免续航直接变成 ERR。
+static constexpr uint32_t CHARGER_STATUS_SAMPLE_INTERVAL_MS = 100;
+static constexpr uint32_t CHARGER_STAT_BLINK_TIMEOUT_MS = 1800;
+static constexpr uint32_t CHARGER_STAT_EDGE_MIN_INTERVAL_MS = 250;
+static constexpr uint32_t CHARGER_STAT_EDGE_MAX_INTERVAL_MS = 1500;
 static constexpr uint16_t BATTERY_BT_TX_FALLBACK_CURRENT_MA = 110;
 static constexpr uint16_t BATTERY_BT_TX_CURRENT_MIN_MA = 20;
 static constexpr uint16_t BATTERY_BT_TX_CURRENT_MAX_MA = 500;
@@ -36,7 +40,6 @@ static constexpr uint32_t BATTERY_BT_TX_PROBE_INTERVAL_MS = 30UL * 1000UL;
 static constexpr uint16_t BATTERY_RUNTIME_MIN_DISCHARGE_MA = 20;
 static constexpr uint16_t BATTERY_RUNTIME_SHIFT_MIN_MA = 35;
 static constexpr uint8_t BATTERY_RUNTIME_SHIFT_PERCENT = 30;
-static constexpr uint32_t CHARGER_UI_SAMPLE_INTERVAL_MS = 1000;
 static constexpr uint8_t BATTERY_UI_BOOT_SAMPLE_COUNT = 5;
 
 static constexpr uint8_t BATTERY_SHUTDOWN_SOC_PERCENT = 5;
@@ -51,7 +54,14 @@ static uint32_t s_battery_shutdown_last_check_ms = 0;
 static uint8_t s_battery_shutdown_confirm_count = 0;
 static BatteryShutdownReason s_battery_shutdown_last_reason = BatteryShutdownReason::None;
 static uint32_t s_battery_ui_last_sample_ms = 0;
-static uint32_t s_charger_ui_last_sample_ms = 0;
+static uint32_t s_charger_status_last_sample_ms = 0;
+static ChargerStatus s_charger_status_cache{};
+static bool s_charger_stat_level_initialized = false;
+static bool s_charger_stat_last_level = true;
+static bool s_charger_stat_blinking = false;
+static uint8_t s_charger_stat_edge_count = 0;
+static uint32_t s_charger_stat_last_edge_ms = 0;
+static portMUX_TYPE s_charger_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_battery_runtime_last_sample_ms = 0;
 static uint32_t s_battery_sample_not_before_ms = 0;
 static uint8_t s_battery_ui_sample_count = 0;
@@ -508,6 +518,10 @@ void board_hw_i2c_service()
     // 总线恢复只在主循环执行，避免在任意设备事务内部重建 Wire。
     (void)i2c_bus_service();
     mcp23017_u3_service();
+
+    // BQ25606 STAT 的故障暂停状态以 1Hz 闪烁输出；
+    // 主循环高频服务按 100ms 采样，避免 UI 1fps 刷新漏掉闪烁。
+    board_hw_charger_status_service();
 }
 
 BatterySample board_hw_read_battery()
@@ -527,12 +541,17 @@ BatterySample board_hw_read_battery()
     s.mv_adc = 0;
     s.soc_percent = bq.soc_percent;
     s.average_current_ma = bq.average_current_ma;
+    s.average_current_valid = bq.average_current_valid;
     s.remaining_capacity_mah = bq.remaining_capacity_mah;
+    s.remaining_capacity_valid = bq.remaining_capacity_valid;
     s.full_charge_capacity_mah = bq.full_charge_capacity_mah;
+    s.full_charge_capacity_valid = bq.full_charge_capacity_valid;
     s.design_capacity_mah = bq.design_capacity_mah;
+    s.design_capacity_valid = bq.design_capacity_valid;
     s.flags = bq.flags;
     s.raw = bq.flags;
     s.state_of_health_percent = bq.state_of_health_percent;
+    s.state_of_health_valid = bq.state_of_health_valid;
 
     return s;
 }
@@ -565,37 +584,90 @@ ChargerStatus board_hw_read_charger_status()
     // BQ STAT 经过 Q4 反相后接到 MCP23017。
     // 因此 MCP 读到 CHG_STAT = 高，才表示 BQ STAT = 低，也就是正在充电。
     s.charging = chg_level;
+    s.stat_raw_high = !chg_level;
+    s.updated_ms = millis();
 
     return s;
 }
 
-static void board_hw_update_charger_status_cache()
+void board_hw_charger_status_service()
 {
-    const ChargerStatus chg = board_hw_read_charger_status();
-
-    if (!chg.valid) {
+    const uint32_t now = millis();
+    if (s_charger_status_last_sample_ms != 0 &&
+        now - s_charger_status_last_sample_ms < CHARGER_STATUS_SAMPLE_INTERVAL_MS) {
         return;
     }
+    s_charger_status_last_sample_ms = now;
 
-    const bool power_state_changed =
-        s_battery_ui_status.external_power_good != chg.external_power_good ||
-        s_battery_ui_status.charging != chg.charging;
+    ChargerStatus sample = board_hw_read_charger_status();
+    if (!sample.valid) return;
 
-    // PG/CHG 是数字状态，更新它不需要重新访问 BQ27441。
-    // 这样插 USB 后，闪电图标最多 1 秒内出现。
-    s_battery_ui_status.external_power_good = chg.external_power_good;
-    s_battery_ui_status.charging = chg.charging;
-    s_charger_ui_last_sample_ms = millis();
+    if (!sample.external_power_good) {
+        s_charger_stat_level_initialized = true;
+        s_charger_stat_last_level = sample.chg_level;
+        s_charger_stat_blinking = false;
+        s_charger_stat_edge_count = 0;
+        s_charger_stat_last_edge_ms = 0;
+    } else if (!s_charger_stat_level_initialized) {
+        s_charger_stat_level_initialized = true;
+        s_charger_stat_last_level = sample.chg_level;
+        s_charger_stat_blinking = false;
+        s_charger_stat_edge_count = 0;
+        s_charger_stat_last_edge_ms = 0;
+    } else if (sample.chg_level != s_charger_stat_last_level) {
+        const uint32_t edge_interval =
+            s_charger_stat_last_edge_ms == 0
+                ? 0
+                : now - s_charger_stat_last_edge_ms;
 
-    if (power_state_changed) {
-        board_hw_battery_estimate_notify_load_change();
+        if (s_charger_stat_last_edge_ms != 0 &&
+            edge_interval >= CHARGER_STAT_EDGE_MIN_INTERVAL_MS &&
+            edge_interval <= CHARGER_STAT_EDGE_MAX_INTERVAL_MS) {
+            if (s_charger_stat_edge_count < 255) ++s_charger_stat_edge_count;
+        } else {
+            s_charger_stat_edge_count = 1;
+            s_charger_stat_blinking = false;
+        }
+
+        s_charger_stat_last_edge_ms = now;
+        s_charger_stat_last_level = sample.chg_level;
+        if (s_charger_stat_edge_count >= 2) {
+            s_charger_stat_blinking = true;
+        }
     }
+
+    if (s_charger_stat_last_edge_ms != 0 &&
+        now - s_charger_stat_last_edge_ms > CHARGER_STAT_BLINK_TIMEOUT_MS) {
+        s_charger_stat_blinking = false;
+        s_charger_stat_edge_count = 0;
+        s_charger_stat_last_edge_ms = 0;
+    }
+
+    sample.stat_raw_high = !sample.chg_level;
+    sample.stat_blinking = s_charger_stat_blinking;
+    sample.stat_edge_count = s_charger_stat_edge_count;
+    // A blinking STAT means charge suspend/fault, not a stable charging state.
+    sample.charging = sample.charging && !sample.stat_blinking;
+    sample.updated_ms = now;
+
+    portENTER_CRITICAL(&s_charger_status_mux);
+    s_charger_status_cache = sample;
+    portEXIT_CRITICAL(&s_charger_status_mux);
+}
+
+ChargerStatus board_hw_get_charger_status_cached()
+{
+    portENTER_CRITICAL(&s_charger_status_mux);
+    const ChargerStatus snapshot = s_charger_status_cache;
+    portEXIT_CRITICAL(&s_charger_status_mux);
+    return snapshot;
 }
 
 static void board_hw_update_battery_status_cache()
 {
     const BatterySample bat = board_hw_read_battery();
-    const ChargerStatus chg = board_hw_read_charger_status();
+    const ChargerStatus chg = board_hw_get_charger_status_cached();
+    const uint32_t now = millis();
 
     BatteryUiStatus out = s_battery_ui_status;
 
@@ -606,11 +678,17 @@ static void board_hw_update_battery_status_cache()
         out.raw = bat.raw;
         out.percent = bat.soc_percent;
         out.average_current_ma = bat.average_current_ma;
+        out.average_current_valid = bat.average_current_valid;
         out.remaining_capacity_mah = bat.remaining_capacity_mah;
+        out.remaining_capacity_valid = bat.remaining_capacity_valid;
         out.full_charge_capacity_mah = bat.full_charge_capacity_mah;
+        out.full_charge_capacity_valid = bat.full_charge_capacity_valid;
         out.design_capacity_mah = bat.design_capacity_mah;
+        out.design_capacity_valid = bat.design_capacity_valid;
         out.flags = bat.flags;
         out.state_of_health_percent = bat.state_of_health_percent;
+        out.state_of_health_valid = bat.state_of_health_valid;
+        out.updated_ms = now;
     }
 
     out.gpout_level = bat.gpout_level;
@@ -618,34 +696,46 @@ static void board_hw_update_battery_status_cache()
     if (chg.valid) {
         out.external_power_good = chg.external_power_good;
         out.charging = chg.charging;
-        s_charger_ui_last_sample_ms = millis();
     }
 
-    out.updated_ms = millis();
-
+    // 充电器数字状态可以独立更新；但电量计核心读取失败时，不能把旧电量数据伪装成新采样。
     s_battery_ui_status = out;
-    s_battery_ui_last_sample_ms = out.updated_ms;
-    s_battery_runtime_last_sample_ms = out.updated_ms;
+    if (!bat.valid) {
+        return;
+    }
 
-    if (bat.valid) {
+    s_battery_ui_last_sample_ms = now;
+    s_battery_runtime_last_sample_ms = now;
+
+    if (out.charging || out.external_power_good) {
+        battery_bt_tx_estimate_deactivate();
+        reset_battery_runtime_estimate(
+            out.charging
+                ? BatteryRuntimeEstimateState::Charging
+                : BatteryRuntimeEstimateState::ExternalPower,
+            now);
+    } else if (bat.average_current_valid && bat.remaining_capacity_valid) {
         if (battery_bt_tx_is_active() &&
-            !out.charging &&
-            !out.external_power_good &&
             bat.remaining_capacity_mah > 0 &&
             bat.average_current_ma <= -static_cast<int16_t>(BATTERY_RUNTIME_MIN_DISCHARGE_MA)) {
             battery_bt_tx_estimate_reanchor(
                 bat.remaining_capacity_mah,
                 static_cast<uint16_t>(-static_cast<int32_t>(bat.average_current_ma)),
-                out.updated_ms,
+                now,
                 true);
-            battery_bt_tx_estimate_update(out.updated_ms);
+            battery_bt_tx_estimate_update(now);
         } else {
             battery_bt_tx_estimate_deactivate();
             update_battery_runtime_estimate(
                 bat.average_current_ma,
                 bat.remaining_capacity_mah,
-                out.updated_ms);
+                now);
         }
+    } else {
+        battery_bt_tx_estimate_deactivate();
+        reset_battery_runtime_estimate(
+            BatteryRuntimeEstimateState::Unavailable,
+            now);
     }
 
     if (s_battery_ui_sample_count < 255) {
@@ -657,11 +747,18 @@ void board_hw_battery_status_tick()
 {
     const uint32_t now = millis();
 
-    // PG/CHG 状态单独快刷。
-    // 插 USB / 拔 USB 后，UI 闪电图标不需要等 1 分钟。
-    if (s_charger_ui_last_sample_ms == 0 ||
-        now - s_charger_ui_last_sample_ms >= CHARGER_UI_SAMPLE_INTERVAL_MS) {
-        board_hw_update_charger_status_cache();
+    // STAT 波形由 loopTask 中的 board_hw_i2c_service() 独立采样；
+    // UI 任务只消费缓存，避免两个任务并发更新边沿检测状态。
+    const ChargerStatus chg = board_hw_get_charger_status_cached();
+    if (chg.valid) {
+        const bool power_state_changed =
+            s_battery_ui_status.external_power_good != chg.external_power_good ||
+            s_battery_ui_status.charging != chg.charging;
+        s_battery_ui_status.external_power_good = chg.external_power_good;
+        s_battery_ui_status.charging = chg.charging;
+        if (power_state_changed) {
+            board_hw_battery_estimate_notify_load_change();
+        }
     }
 
     // 负载变化可能来自 AudioTask 或主循环；这里只消费事件并修改估算状态，
@@ -775,7 +872,9 @@ void board_hw_battery_status_tick()
     }
 
     s_battery_ui_status.average_current_ma = runtime.average_current_ma;
+    s_battery_ui_status.average_current_valid = true;
     s_battery_ui_status.remaining_capacity_mah = runtime.remaining_capacity_mah;
+    s_battery_ui_status.remaining_capacity_valid = true;
     s_battery_ui_status.updated_ms = now;
 
     update_battery_runtime_estimate(

@@ -1360,20 +1360,22 @@ bool player_play_radio_index(int idx)
     // 保留旧返回上下文作为兼容回退。
     player_save_radio_return_context_if_needed();
 
-    if (player_source_type_get() == PlayerSourceType::NET_RADIO) {
-        audio_radio_backend_stop();
+    if (player_source_type_get() == PlayerSourceType::NET_RADIO &&
+        !audio_radio_backend_stop()) {
+        LOGW("[电台] 上一电台未完全停止，取消切台");
+        return false;
     }
     bool old_audio_closed = true;
     if (audio_service_is_playing() || audio_service_is_paused()) {
         old_audio_closed = audio_service_stop(true);
     }
+    if (!old_audio_closed) {
+        LOGW("[电台] 旧音源未完全停止，取消新电台启动");
+        return false;
+    }
     control_prepare_for_radio_source();
     // 旧音源已确认关闭、网络电台尚未启动，才提交PSRAM中的待写配置。
-    if (old_audio_closed) {
-        (void)storage_config_commit_pending(4000);
-    } else if (storage_config_has_pending()) {
-        LOGW("[配置文件] 切换电台前未确认旧音频关闭，跳过待写配置提交");
-    }
+    (void)storage_config_commit_pending(4000);
     control_normalize_remote_mode_category("网络收音机");
 
     player_source_set_radio_stub(idx, item, String("connecting"), String());
@@ -1412,20 +1414,24 @@ bool player_play_radio_index(int idx)
     return false;
 }
 
-void player_stop_radio()
+bool player_stop_radio()
 {
     player_control_mark_manual_stop();
     (void)player_snapshot_capture_current_source();
-    audio_radio_backend_stop();
+    if (!audio_radio_backend_stop()) {
+        LOGW("[电台] 停止未完成，保留当前电台源状态");
+        return false;
+    }
     player_source_clear_radio();
+    return true;
 }
 
 bool player_return_from_radio_to_local() {
     const PlayerSourceState source = player_source_get();
     if (source.type == PlayerSourceType::NET_RADIO) {
-        audio_radio_backend_stop();
+        if (!audio_radio_backend_stop()) return false;
     } else if (source.type == PlayerSourceType::NET_TRACK) {
-        audio_service_stop(true);
+        if (!audio_service_stop(true)) return false;
     } else {
         return false;
     }
@@ -1492,7 +1498,10 @@ bool player_return_from_network_to_local()
     LOGD("[网络歌曲] 返回本地目标=%d", target);
 
     control_clear_net_track_start_pending();
-    audio_service_stop(true);
+    if (!audio_service_stop(true)) {
+        LOGW("[网络歌曲] 旧网络音源未完全停止，取消返回本地");
+        return false;
+    }
 
     // 清掉 NET_TRACK，避免 EOF watchdog 或自动下一首继续把 NAS 歌曲拉起来。
     player_source_clear_net_track();
@@ -1532,8 +1541,18 @@ static bool control_play_net_track_index_impl(int idx, bool reset_shuffle)
     const PlayerSourceState before_source = player_source_get();
 
     if (before_source.type != PlayerSourceType::NET_TRACK) {
-        // 从本地/电台进入 NAS 前，先保留原音源状态，再恢复 NAS 自己的顺序/随机模式。
+        // 从本地/电台进入 NAS 前，先保留原音源状态。
         (void)player_snapshot_capture_current_source();
+    }
+
+    if (before_source.type == PlayerSourceType::NET_RADIO &&
+        !audio_radio_backend_stop()) {
+        LOGW("[网络歌曲] 网络电台尚未完全停止，取消 NAS 起播");
+        return false;
+    }
+
+    if (before_source.type != PlayerSourceType::NET_TRACK) {
+        // 旧音源确认停止后，再恢复 NAS 自己的顺序/随机模式。
         (void)player_snapshot_apply_net_context();
     }
 
@@ -1545,22 +1564,19 @@ static bool control_play_net_track_index_impl(int idx, bool reset_shuffle)
         }
     }
 
-    if (player_source_type_get() == PlayerSourceType::NET_RADIO) {
-        audio_radio_backend_stop();
-    }
-
     bool old_audio_closed = true;
-    if (audio_service_is_playing() || audio_service_is_paused()) {
+    if (before_source.type != PlayerSourceType::NET_RADIO &&
+        (audio_service_is_playing() || audio_service_is_paused())) {
         old_audio_closed = audio_service_stop(true);
+    }
+    if (!old_audio_closed) {
+        LOGW("[网络歌曲] 旧音源未完全停止，取消 NAS 起播");
+        return false;
     }
 
     control_prepare_for_radio_source();
     // 旧音源已确认关闭、NAS新流尚未启动，才提交PSRAM中的待写配置。
-    if (old_audio_closed) {
-        (void)storage_config_commit_pending(4000);
-    } else if (storage_config_has_pending()) {
-        LOGW("[配置文件] 切换NAS歌曲前未确认旧音频关闭，跳过待写配置提交");
-    }
+    (void)storage_config_commit_pending(4000);
     control_normalize_remote_mode_category("NAS播放");
 
     player_source_set_net_track_stub(idx, item, url, String("connecting"), String());

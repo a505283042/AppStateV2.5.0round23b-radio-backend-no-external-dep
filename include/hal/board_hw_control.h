@@ -29,11 +29,16 @@ struct BatterySample {
 
     uint8_t soc_percent = 0;
     int16_t average_current_ma = 0;
+    bool average_current_valid = false;
     uint16_t remaining_capacity_mah = 0;
+    bool remaining_capacity_valid = false;
     uint16_t full_charge_capacity_mah = 0;
+    bool full_charge_capacity_valid = false;
     uint16_t design_capacity_mah = 0;
+    bool design_capacity_valid = false;
     uint16_t flags = 0;
     uint16_t state_of_health_percent = 0;
+    bool state_of_health_valid = false;
     bool gpout_level = true;
 };
 
@@ -45,6 +50,12 @@ struct ChargerStatus {
 
     bool external_power_good = false;
     bool charging = false;
+
+    // CHG_STAT 经 Q4 反相后进入 MCP23017；stat_raw_high 是 BQ25606 STAT 引脚实际逻辑电平。
+    bool stat_raw_high = true;
+    bool stat_blinking = false;
+    uint8_t stat_edge_count = 0;
+    uint32_t updated_ms = 0;
 };
 
 enum class BatteryRuntimeEstimateState : uint8_t {
@@ -66,11 +77,16 @@ struct BatteryUiStatus {
 
     uint8_t percent = 0;
     int16_t average_current_ma = 0;
+    bool average_current_valid = false;
     uint16_t remaining_capacity_mah = 0;
+    bool remaining_capacity_valid = false;
     uint16_t full_charge_capacity_mah = 0;
+    bool full_charge_capacity_valid = false;
     uint16_t design_capacity_mah = 0;
+    bool design_capacity_valid = false;
     uint16_t flags = 0;
     uint16_t state_of_health_percent = 0;
+    bool state_of_health_valid = false;
     bool gpout_level = true;
 
     bool external_power_good = false;
@@ -90,6 +106,8 @@ struct BatteryUiStatus {
 void board_hw_i2c_service();
 
 void board_hw_battery_status_tick();
+void board_hw_charger_status_service();
+ChargerStatus board_hw_get_charger_status_cached();
 BatteryUiStatus board_hw_get_battery_status_cached();
 const char* board_hw_battery_runtime_state_label(BatteryRuntimeEstimateState state);
 void board_hw_battery_estimate_notify_load_change();

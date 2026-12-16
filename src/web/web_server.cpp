@@ -6385,9 +6385,10 @@ static void web_handle_radio_play() {
 static void web_handle_radio_stop() {
   if (player_return_from_radio_to_local()) {
     web_send_json_ok_simple("已返回本地播放");
-  } else {
-    player_stop_radio();
+  } else if (player_stop_radio()) {
     web_send_json_ok_simple("已停止电台");
+  } else {
+    web_send_json_err("电台停止失败，网络任务尚未完全退出", 500);
   }
 }
 static void web_handle_netmusic() {

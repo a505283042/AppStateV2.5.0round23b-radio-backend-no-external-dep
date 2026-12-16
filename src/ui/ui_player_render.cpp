@@ -3120,7 +3120,7 @@ void cover_info_draw()
   uint32_t el_ms = audio_get_play_ms();
   uint32_t total_ms = audio_get_total_ms();
 
-  char total_str[6];
+  char total_str[12];
   if (total_ms >= 1000 && total_ms != 0xFFFFFFFFu) {
     fmt_mmss(total_ms, total_str);
   } else {

@@ -75,11 +75,15 @@ void draw_time_bar(LGFX_Sprite* dst,
   }
   // ===== 修改结束 =====
 
-  // 时间文本
-  char el[6];
-  fmt_mmss(el_ms, el);
+  // 时间文本：已知时长的曲目显示完整时间；电台等直播流每100分钟循环显示。
+  char el[12];
+  if (total_ms >= 1000 && total_ms != 0xFFFFFFFFu) {
+    fmt_mmss(el_ms, el);
+  } else {
+    fmt_mmss_cycle100(el_ms, el);
+  }
 
-  char total_str[6];
+  char total_str[12];
   if (total_ms >= 1000 && total_ms != 0xFFFFFFFFu) fmt_mmss(total_ms, total_str);
   else { memcpy(total_str, "--:--", 6); }
 

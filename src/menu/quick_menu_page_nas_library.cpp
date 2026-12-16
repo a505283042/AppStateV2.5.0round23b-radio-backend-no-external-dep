@@ -40,6 +40,11 @@ bool open_source(uint8_t idx)
         return false;
     }
 
+    if (player_source_type_get() == PlayerSourceType::NET_RADIO &&
+        !player_stop_radio()) {
+        return false;
+    }
+
     const uint8_t active = net_music_catalog_active_source_index();
     if (idx != active) {
         // 先把旧曲库的浏览位置与播放快照写入它自己的 NVS key。

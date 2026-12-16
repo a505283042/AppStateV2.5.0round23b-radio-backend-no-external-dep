@@ -42,7 +42,7 @@ bool player_control_try_auto_next(bool entered, bool started);
 /** 播放一个网络电台（HTTP MP3 流 MVP）。 */
 bool player_play_radio_index(int idx);
 /** 停止网络电台并清空电台源状态。 */
-void player_stop_radio();
+bool player_stop_radio();
 /** 从电台播放返回到本地播放。 */
 bool player_return_from_radio_to_local();
 

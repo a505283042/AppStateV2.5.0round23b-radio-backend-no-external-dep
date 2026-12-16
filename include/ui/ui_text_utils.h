@@ -14,9 +14,13 @@ struct Wrapped2Line {
 // 参数: y - Y 坐标, pad - 左右边距, x0 - 输出起始 X, w - 输出宽度
 void circle_span(int y, int pad, int& x0, int& w);
 
-// 时间格式化：将毫秒转换为 MM:SS 格式
+// 时间格式化：将毫秒转换为 M:SS / MM:SS / MMM:SS 格式，不对分钟数封顶。
+// 参数: ms - 毫秒数, out - 输出缓冲区（至少 12 字节）
+void fmt_mmss(uint32_t ms, char out[12]);
+
+// 直播/未知时长播放用：显示时间每 100 分钟循环为 00:00，不影响底层播放计时。
 // 参数: ms - 毫秒数, out - 输出缓冲区（至少 6 字节）
-void fmt_mmss(uint32_t ms, char out[6]);
+void fmt_mmss_cycle100(uint32_t ms, char out[6]);
 
 // 像素级文本截断：按最大像素宽度截断（末尾加 ...）
 // 参数: dst - 目标精灵, s - 原始字符串, max_w - 最大宽度

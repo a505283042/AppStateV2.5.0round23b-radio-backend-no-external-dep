@@ -221,13 +221,26 @@ void circle_span(int y, int pad, int& x0, int& w)
   w = half * 2 + 1;
 }
 
-void fmt_mmss(uint32_t ms, char out[6])
+void fmt_mmss(uint32_t ms, char out[12])
 {
-  uint32_t s = ms / 1000;
-  uint32_t m = s / 60;
-  s %= 60;
-  if (m > 99) { m = 99; s = 59; } // 封顶处理，显示 99:59
-  snprintf(out, 6, "%02u:%02u", (unsigned)m, (unsigned)s);
+  const uint32_t total_seconds = ms / 1000UL;
+  const uint32_t minutes = total_seconds / 60UL;
+  const uint32_t seconds = total_seconds % 60UL;
+  // uint32_t 毫秒对应的最大分钟数不足 100000，12 字节足够。
+  snprintf(out, 12, "%02lu:%02lu",
+           static_cast<unsigned long>(minutes),
+           static_cast<unsigned long>(seconds));
+}
+
+void fmt_mmss_cycle100(uint32_t ms, char out[6])
+{
+  constexpr uint32_t kCycleSeconds = 100UL * 60UL;
+  const uint32_t display_seconds = (ms / 1000UL) % kCycleSeconds;
+  const uint32_t minutes = display_seconds / 60UL;
+  const uint32_t seconds = display_seconds % 60UL;
+  snprintf(out, 6, "%02lu:%02lu",
+           static_cast<unsigned long>(minutes),
+           static_cast<unsigned long>(seconds));
 }
 
 // 按像素宽度截断文本（末尾加 ...）

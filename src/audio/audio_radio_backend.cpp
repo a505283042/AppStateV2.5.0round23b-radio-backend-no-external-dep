@@ -24,7 +24,7 @@ uint8_t s_retry_count = 0;
 static constexpr uint32_t kRadioStartTimeoutMs = 25000;
 static constexpr uint32_t kRetryStableResetMs = 30000;
 static constexpr uint32_t kRetryDelayMs[] = {1000, 2000, 4000, 8000, 15000};
-static constexpr uint8_t kRetryLimit =
+static constexpr uint8_t kRetryDelayCount =
     (uint8_t)(sizeof(kRetryDelayMs) / sizeof(kRetryDelayMs[0]));
 
 static bool time_reached(uint32_t now_ms, uint32_t target_ms)
@@ -80,7 +80,7 @@ static void restore_station_fields()
   s_status.supported = true;
   s_status.station = s_station;
   s_status.info = s_region;
-  s_status.retry_limit = kRetryLimit;
+  s_status.retry_limit = 0;  // 网络电台持续重试，不设总次数上限
 }
 
 static void set_connecting_status(bool retrying, uint32_t retry_in_ms = 0)
@@ -147,10 +147,9 @@ static bool queue_current_station(bool retrying)
   set_connecting_status(retrying);
 
   if (retrying) {
-    LOGI("[电台] 自动重连请求已入队：请求=%lu 次数=%u/%u 名称=%s",
+    LOGI("[电台] 自动重连请求已入队：请求=%lu 累计次数=%u（持续重试）名称=%s",
          (unsigned long)s_pending_request_id,
          (unsigned)s_retry_count,
-         (unsigned)kRetryLimit,
          s_station.c_str());
   } else {
     LOGI("[电台] 异步起播请求已入队：请求=%lu 名称=%s",
@@ -177,24 +176,21 @@ static void schedule_retry_or_fail(const char* error)
     return;
   }
 
-  if (s_retry_count >= kRetryLimit) {
-    LOGW("[电台] 自动重连次数已耗尽：次数=%u 原因=%s",
-         (unsigned)s_retry_count,
-         effective_error);
-    set_terminal_error(effective_error);
-    return;
-  }
-
-  const uint32_t delay_ms = kRetryDelayMs[s_retry_count];
-  ++s_retry_count;
+  // 连续流可能因服务器会话时限、TCP 重置或 Wi-Fi 漫游而中断。
+  // 重连间隔按 1/2/4/8/15 秒退避，之后固定 15 秒持续尝试，不因次数耗尽而终止。
+  const uint8_t delay_index =
+      s_retry_count < kRetryDelayCount
+          ? s_retry_count
+          : static_cast<uint8_t>(kRetryDelayCount - 1U);
+  const uint32_t delay_ms = kRetryDelayMs[delay_index];
+  if (s_retry_count < 255U) ++s_retry_count;
   s_retry_waiting = true;
   s_retry_due_ms = millis() + delay_ms;
   set_connecting_status(true, delay_ms);
 
-  LOGW("[电台] 播放中断，%lums 后自动重连：次数=%u/%u 原因=%s",
+  LOGW("[电台] 播放中断，%lums 后自动重连：第%u次，持续重试，原因=%s",
        (unsigned long)delay_ms,
        (unsigned)s_retry_count,
-       (unsigned)kRetryLimit,
        effective_error);
 }
 
@@ -264,7 +260,7 @@ bool audio_radio_backend_start(const RadioItem& item)
   return s_session_active;
 }
 
-void audio_radio_backend_stop()
+bool audio_radio_backend_stop()
 {
   // 先关闭逻辑会话，再取消 AudioTask；这样取消快照返回时不会再次触发自动重连。
   s_session_active = false;
@@ -275,11 +271,25 @@ void audio_radio_backend_stop()
   s_playing_since_ms = 0;
   s_retry_count = 0;
 
-  audio_service_stop(true);
+  const bool stopped = audio_service_stop(true);
+  if (!stopped) {
+    s_status.active = false;
+    s_status.running = false;
+    s_status.connecting = false;
+    s_status.retrying = false;
+    s_status.error = "audio_stop_timeout";
+    LOGW("[电台] 停止未确认：AudioTask/HLS 网络任务尚未完全退出");
+    return false;
+  }
+
   s_format = String();
+  s_station = String();
+  s_url = String();
+  s_region = String();
   s_status = RadioBackendStatus{};
   s_status.supported = true;
-  s_status.retry_limit = kRetryLimit;
+  s_status.retry_limit = 0;  // 网络电台持续重试，不设总次数上限
+  return true;
 }
 
 void audio_radio_backend_loop()

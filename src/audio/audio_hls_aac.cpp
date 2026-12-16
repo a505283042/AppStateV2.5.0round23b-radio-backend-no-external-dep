@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <Client.h>
 #include <HTTPClient.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -37,6 +38,7 @@ static constexpr uint32_t kSegmentReadTimeoutMs = 20000U;
 static constexpr uint32_t kPlaylistMaxBytes = 16U * 1024U;
 static constexpr size_t kPlaylistMaxSegments = 16U;
 static constexpr uint32_t kNetTaskStackBytes = 12288U;
+static constexpr uint32_t kNetTaskStopTimeoutMs = 3000U;
 
 enum class HlsContainer : uint8_t { Unknown = 0, AacAdts, MpegTs };
 enum class DecoderKind : uint8_t { None = 0, Aac, Ts };
@@ -50,6 +52,8 @@ static size_t s_ring_count = 0;
 static SemaphoreHandle_t s_ring_mutex = nullptr;
 static TaskHandle_t s_net_task = nullptr;
 static SemaphoreHandle_t s_net_task_done = nullptr;
+static SemaphoreHandle_t s_active_client_mutex = nullptr;
+static Client* s_active_client = nullptr;
 static volatile uint32_t s_net_task_done_operation_id = 0;
 static volatile bool s_stop_requested = false;
 static String s_initial_url;
@@ -61,10 +65,12 @@ static char s_error[96] = {0};
 
 static uint8_t* s_input = nullptr;
 static size_t s_input_capacity = 0;
+static bool s_input_is_psram = false;
 static size_t s_input_offset = 0;
 static size_t s_input_length = 0;
 static uint8_t* s_pcm = nullptr;
 static size_t s_pcm_capacity = 0;
+static bool s_pcm_is_psram = false;
 static size_t s_pcm_pending_offset_frames = 0;
 static size_t s_pcm_pending_frames = 0;
 static uint32_t s_sample_rate = 0;
@@ -82,6 +88,90 @@ static bool operation_current()
          s_operation_id != 0 &&
          audio_mp3_audiotools_source_operation_is_current(s_operation_id);
 }
+
+static const char* buffer_region(const void* ptr, bool is_psram)
+{
+  if (!ptr) return "none";
+  // These buffers are allocated explicitly from either the PSRAM or internal heap.
+  return is_psram ? "PSRAM" : "INTERNAL";
+}
+
+static void log_hls_memory(const char* stage)
+{
+  LOGI("[HLS][RAM] %s input=%uB/%s pcm=%uB/%s internal_free=%uB psram_free=%uB",
+       stage ? stage : "memory",
+       (unsigned)s_input_capacity,
+       buffer_region(s_input, s_input_is_psram),
+       (unsigned)s_pcm_capacity,
+       buffer_region(s_pcm, s_pcm_is_psram),
+       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+       (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+}
+
+static void release_decode_buffers()
+{
+  log_hls_memory("before-release");
+  if (s_input) free(s_input);
+  s_input = nullptr;
+  s_input_capacity = 0;
+  s_input_is_psram = false;
+  s_input_offset = 0;
+  s_input_length = 0;
+
+  if (s_pcm) free(s_pcm);
+  s_pcm = nullptr;
+  s_pcm_capacity = 0;
+  s_pcm_is_psram = false;
+  s_pcm_pending_offset_frames = 0;
+  s_pcm_pending_frames = 0;
+  log_hls_memory("after-release");
+}
+
+static bool register_active_client(Client* client)
+{
+  if (!client || !s_active_client_mutex ||
+      xSemaphoreTake(s_active_client_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return false;
+  }
+  const bool available = s_active_client == nullptr;
+  if (available) s_active_client = client;
+  xSemaphoreGive(s_active_client_mutex);
+  return available;
+}
+
+static void unregister_active_client(Client* client)
+{
+  if (!client || !s_active_client_mutex) return;
+  if (xSemaphoreTake(s_active_client_mutex, portMAX_DELAY) != pdTRUE) return;
+  if (s_active_client == client) s_active_client = nullptr;
+  xSemaphoreGive(s_active_client_mutex);
+}
+
+static void abort_active_client()
+{
+  if (!s_active_client_mutex) return;
+  if (xSemaphoreTake(s_active_client_mutex, portMAX_DELAY) != pdTRUE) return;
+  if (s_active_client) {
+    LOGI("[HLS] 正在中断活动 HTTP 客户端");
+    s_active_client->stop();
+  }
+  xSemaphoreGive(s_active_client_mutex);
+}
+
+class HlsActiveClientGuard {
+ public:
+  explicit HlsActiveClientGuard(Client* client)
+      : client_(client), registered_(register_active_client(client)) {}
+  ~HlsActiveClientGuard()
+  {
+    if (registered_) unregister_active_client(client_);
+  }
+  bool active() const { return registered_; }
+
+ private:
+  Client* client_;
+  bool registered_;
+};
 
 static void clear_error()
 {
@@ -210,7 +300,8 @@ static bool ensure_buffers()
 {
   if (!s_ring_mutex) s_ring_mutex = xSemaphoreCreateMutex();
   if (!s_net_task_done) s_net_task_done = xSemaphoreCreateBinary();
-  if (!s_ring_mutex || !s_net_task_done) {
+  if (!s_active_client_mutex) s_active_client_mutex = xSemaphoreCreateMutex();
+  if (!s_ring_mutex || !s_net_task_done || !s_active_client_mutex) {
     set_error("hls_sync_alloc_failed");
     return false;
   }
@@ -237,7 +328,11 @@ static bool ensure_buffers()
   if (!s_input) {
     s_input = static_cast<uint8_t*>(heap_caps_malloc(
         kInputBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!s_input) s_input = static_cast<uint8_t*>(malloc(kInputBytes));
+    s_input_is_psram = (s_input != nullptr);
+    if (!s_input) {
+      s_input = static_cast<uint8_t*>(heap_caps_malloc(
+          kInputBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
     if (!s_input) {
       set_error("hls_input_alloc_failed");
       return false;
@@ -248,13 +343,19 @@ static bool ensure_buffers()
   if (!s_pcm) {
     s_pcm = static_cast<uint8_t*>(heap_caps_malloc(
         kPcmInitialBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!s_pcm) s_pcm = static_cast<uint8_t*>(malloc(kPcmInitialBytes));
+    s_pcm_is_psram = (s_pcm != nullptr);
+    if (!s_pcm) {
+      s_pcm = static_cast<uint8_t*>(heap_caps_malloc(
+          kPcmInitialBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
     if (!s_pcm) {
       set_error("hls_pcm_alloc_failed");
       return false;
     }
     s_pcm_capacity = kPcmInitialBytes;
   }
+
+  log_hls_memory("allocated");
   return true;
 }
 
@@ -388,6 +489,12 @@ template <typename ClientT>
 static bool fetch_playlist_with_client(ClientT& client, const String& url,
                                        String& body, int& status)
 {
+  HlsActiveClientGuard active_client(&client);
+  if (!active_client.active()) {
+    set_error("hls_active_client_busy");
+    return false;
+  }
+
   HTTPClient http;
   http.setConnectTimeout(kConnectTimeoutMs);
   http.setTimeout(kPlaylistReadTimeoutMs);
@@ -473,6 +580,12 @@ template <typename ClientT>
 static bool download_segment_with_client(ClientT& client, const String& url,
                                          uint32_t operation_id, int& status)
 {
+  HlsActiveClientGuard active_client(&client);
+  if (!active_client.active()) {
+    set_error("hls_active_client_busy");
+    return false;
+  }
+
   HTTPClient http;
   http.setConnectTimeout(kConnectTimeoutMs);
   http.setTimeout(kSegmentReadTimeoutMs);
@@ -558,6 +671,15 @@ static bool download_segment(const String& url, uint32_t operation_id)
   return true;
 }
 
+static void delay_while_operation_current(uint32_t delay_ms, uint32_t operation_id)
+{
+  while (delay_ms > 0 && operation_current() && operation_id == s_operation_id) {
+    const uint32_t slice_ms = delay_ms > 50U ? 50U : delay_ms;
+    vTaskDelay(pdMS_TO_TICKS(slice_ms));
+    delay_ms -= slice_ms;
+  }
+}
+
 static void hls_network_task(void* arg)
 {
   const uint32_t operation_id = static_cast<uint32_t>(
@@ -574,7 +696,7 @@ static void hls_network_task(void* arg)
     if (!WiFi.isConnected()) {
       set_error("wifi_disconnected");
       set_snapshot_flags(true, false, true, true, false);
-      vTaskDelay(pdMS_TO_TICKS(1000));
+      delay_while_operation_current(1000U, operation_id);
       if ((uint32_t)(millis() - last_success_ms) >= kNoDataTimeoutMs) break;
       continue;
     }
@@ -590,7 +712,7 @@ static void hls_network_task(void* arg)
         set_error("hls_playlist_fetch_failed");
       }
       set_snapshot_flags(true, false, true, true, false);
-      vTaskDelay(pdMS_TO_TICKS(1000));
+      delay_while_operation_current(1000U, operation_id);
       if ((uint32_t)(millis() - last_success_ms) >= kNoDataTimeoutMs) break;
       continue;
     }
@@ -627,7 +749,7 @@ static void hls_network_task(void* arg)
       playlist_url = parsed.variant_url;
       first_media_playlist = true;
       have_last_sequence = false;
-      vTaskDelay(pdMS_TO_TICKS(100));
+      delay_while_operation_current(100U, operation_id);
       continue;
     }
 
@@ -674,7 +796,7 @@ static void hls_network_task(void* arg)
     uint32_t poll_ms = parsed.target_duration_s * 500U;
     if (poll_ms < 500U) poll_ms = 500U;
     if (poll_ms > 5000U) poll_ms = 5000U;
-    if (!downloaded_any) vTaskDelay(pdMS_TO_TICKS(poll_ms));
+    if (!downloaded_any) delay_while_operation_current(poll_ms, operation_id);
   }
 
   portENTER_CRITICAL(&s_snapshot_mux);
@@ -776,7 +898,11 @@ static bool ensure_pcm_capacity(size_t needed)
   size_t requested = needed + 4096U;
   uint8_t* next = static_cast<uint8_t*>(heap_caps_malloc(
       requested, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!next) next = static_cast<uint8_t*>(malloc(requested));
+  const bool next_is_psram = (next != nullptr);
+  if (!next) {
+    next = static_cast<uint8_t*>(heap_caps_malloc(
+        requested, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  }
   if (!next) return false;
   if (s_pcm) {
     memcpy(next, s_pcm, s_pcm_capacity);
@@ -784,6 +910,7 @@ static bool ensure_pcm_capacity(size_t needed)
   }
   s_pcm = next;
   s_pcm_capacity = requested;
+  s_pcm_is_psram = next_is_psram;
   return true;
 }
 
@@ -1016,18 +1143,29 @@ static bool stop_network_task()
 {
   s_stop_requested = true;
   const uint32_t operation_id = s_operation_id;
-  if (!s_net_task_done || operation_id == 0 ||
-      s_net_task_done_operation_id == operation_id) return true;
+  if (operation_id == 0 || s_net_task_done_operation_id == operation_id) return true;
+  if (!s_net_task_done) {
+    LOGW("[HLS] 网络任务完成信号不可用，不能确认停止");
+    return false;
+  }
+
+  // 先关闭当前 socket，打断 HTTPClient 的阻塞读取，再等待网络任务释放栈和局部对象。
+  abort_active_client();
 
   const uint32_t started = millis();
   while (s_net_task_done_operation_id != operation_id &&
-         (uint32_t)(millis() - started) < 3000U) {
-    (void)xSemaphoreTake(s_net_task_done, pdMS_TO_TICKS(100));
+         (uint32_t)(millis() - started) < kNetTaskStopTimeoutMs) {
+    (void)xSemaphoreTake(s_net_task_done, pdMS_TO_TICKS(50));
   }
   if (s_net_task_done_operation_id != operation_id) {
-    LOGW("[HLS] 网络任务停止等待超时；保留共享缓冲，禁止启动第二个 HLS 任务");
+    LOGW("[HLS] 网络任务停止等待超时；保留共享缓冲，禁止启动第二个网络音源 op=%lu",
+         (unsigned long)operation_id);
     return false;
   }
+
+  LOGI("[HLS] 网络任务已退出 op=%lu 耗时=%lums",
+       (unsigned long)operation_id,
+       (unsigned long)(millis() - started));
   return true;
 }
 
@@ -1035,7 +1173,10 @@ static bool stop_network_task()
 
 bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
 {
-  audio_hls_aac_stop();
+  if (!audio_hls_aac_stop()) {
+    set_error("hls_previous_network_task_busy");
+    return false;
+  }
   if (s_operation_id != 0) {
     set_error("hls_previous_network_task_busy");
     return false;
@@ -1046,9 +1187,13 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
     set_error("hls_invalid_url_or_operation");
     return false;
   }
-  if (!ensure_buffers()) return false;
+  if (!ensure_buffers()) {
+    (void)audio_hls_aac_stop();
+    return false;
+  }
   if (!audio_mp3_audiotools_source_operation_is_current(operation_id)) {
     set_error("cancelled");
+    (void)audio_hls_aac_stop();
     return false;
   }
 
@@ -1083,6 +1228,7 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
     s_net_task = nullptr;
     s_net_task_done_operation_id = operation_id;
     set_error("hls_network_task_create_failed");
+    (void)audio_hls_aac_stop();
     return false;
   }
 
@@ -1105,23 +1251,23 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
 
   if (!ready) {
     if (!s_error[0]) set_error("hls_startup_prefill_timeout");
-    if (stop_network_task()) s_operation_id = 0;
+    (void)audio_hls_aac_stop();
     return false;
   }
 
   if (!fill_input()) {
     set_error("hls_input_read_failed");
-    if (stop_network_task()) s_operation_id = 0;
+    (void)audio_hls_aac_stop();
     return false;
   }
   s_container = detect_container();
   if (s_container == HlsContainer::Unknown) {
     set_error("hls_unknown_segment_format");
-    if (stop_network_task()) s_operation_id = 0;
+    (void)audio_hls_aac_stop();
     return false;
   }
   if (!open_decoder(s_container)) {
-    if (stop_network_task()) s_operation_id = 0;
+    (void)audio_hls_aac_stop();
     return false;
   }
 
@@ -1135,12 +1281,19 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
   return true;
 }
 
-void audio_hls_aac_stop()
+bool audio_hls_aac_stop()
 {
+  const uint32_t started = millis();
+  const uint32_t operation_id = s_operation_id;
   s_active = false;
   close_decoder();
-  const bool network_stopped = stop_network_task();
-  if (network_stopped) s_operation_id = 0;
+
+  if (!stop_network_task()) {
+    LOGW("[HLS] 停止未完成，保留解码缓冲以避免网络任务访问已释放内存");
+    return false;
+  }
+
+  s_operation_id = 0;
   s_input_offset = 0;
   s_input_length = 0;
   s_pcm_pending_offset_frames = 0;
@@ -1148,7 +1301,15 @@ void audio_hls_aac_stop()
   s_container = HlsContainer::Unknown;
   s_sample_rate = 0;
   s_channels = 0;
+  reset_ring();
+  release_decode_buffers();
+  s_initial_url = String();
   set_snapshot_flags(false, false, false, false, false);
+
+  LOGI("[HLS] 停止完成 op=%lu 总耗时=%lums",
+       (unsigned long)operation_id,
+       (unsigned long)(millis() - started));
+  return true;
 }
 
 bool audio_hls_aac_loop()

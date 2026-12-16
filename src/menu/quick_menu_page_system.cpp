@@ -13,6 +13,7 @@
 #include "hal/mcp23017_u3.h"
 #include "hal/pcf85063.h"
 #include "ui/ui.h"
+#include "utils/log.h"
 
 namespace {
 
@@ -260,6 +261,10 @@ static constexpr uint32_t BATTERY_MENU_CACHE_MS = 800;
 static BatteryUiStatus s_battery_cache{};
 static ChargerStatus s_charger_cache{};
 static uint32_t s_battery_cache_ms = 0;
+static Bq27441Diagnostics s_bq_diag_cache{};
+static bool s_bq_diag_cache_ok = false;
+static uint32_t s_bq_diag_cache_ms = 0;
+static uint32_t s_battery_diag_log_ms = 0;
 
 static void update_battery_menu_cache()
 {
@@ -272,7 +277,59 @@ static void update_battery_menu_cache()
 
     board_hw_battery_status_tick();
     s_battery_cache = board_hw_get_battery_status_cached();
-    s_charger_cache = board_hw_read_charger_status();
+    s_charger_cache = board_hw_get_charger_status_cached();
+
+    // Data Memory 参数低频只读；不进入CFGUPDATE、不修改充电或电量计配置。
+    if (s_bq_diag_cache_ms == 0 ||
+        now - s_bq_diag_cache_ms >= 5000UL) {
+        s_bq_diag_cache_ok = bq27441_read_diagnostics(&s_bq_diag_cache);
+        s_bq_diag_cache_ms = now;
+    }
+
+    // 仅在电池信息页被访问时输出诊断日志，避免后台持续刷屏。
+    if (s_battery_diag_log_ms == 0 ||
+        now - s_battery_diag_log_ms >= 5000UL) {
+        s_battery_diag_log_ms = now;
+        const char* charger_state =
+            !s_charger_cache.valid ? "invalid" :
+            !s_charger_cache.external_power_good ? "no-input" :
+            s_charger_cache.stat_blinking ? "stat-blink" :
+            s_charger_cache.charging ? "charging" : "stat-high";
+        LOGI("[BAT_DIAG] BQ25606 pins PGn=%u CHG_STAT_MCP=%u STAT_pin=%u power_good=%d state=%s blink=%d edges=%u; BQ27441 valid=%d V=%s%umV SOC=%s%u Flags=%s0x%04X FC=%d CHG_allowed=%d Iavg=%s%d RM=%s%u FCC=%s%u CTRL=%s0x%04X OP=%s0x%04X TermV=%s%umV TaperRate=%s%u TaperV=%s%umV",
+             s_charger_cache.pg_level ? 1u : 0u,
+             s_charger_cache.chg_level ? 1u : 0u,
+             s_charger_cache.stat_raw_high ? 1u : 0u,
+             s_charger_cache.external_power_good ? 1 : 0,
+             charger_state,
+             s_charger_cache.stat_blinking ? 1 : 0,
+             static_cast<unsigned>(s_charger_cache.stat_edge_count),
+             s_bq_diag_cache_ok ? 1 : 0,
+             s_bq_diag_cache.voltage_valid ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.voltage_mv),
+             s_bq_diag_cache.soc_valid ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.soc_percent),
+             s_bq_diag_cache.flags_valid ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.flags),
+             (s_bq_diag_cache.flags & BQ27441_FLAG_FC) ? 1 : 0,
+             (s_bq_diag_cache.flags & BQ27441_FLAG_CHG) ? 1 : 0,
+             s_bq_diag_cache.average_current_valid ? "valid:" : "invalid:",
+             static_cast<int>(s_bq_diag_cache.average_current_ma),
+             s_bq_diag_cache.remaining_capacity_valid ? "valid:" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.remaining_capacity_mah),
+             s_bq_diag_cache.full_charge_capacity_valid ? "valid:" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.full_charge_capacity_mah),
+             (s_bq_diag_cache_ok && s_bq_diag_cache.control_status_valid) ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.control_status),
+             (s_bq_diag_cache_ok && s_bq_diag_cache.op_config_valid) ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.op_config),
+             (s_bq_diag_cache_ok && s_bq_diag_cache.state_data_valid) ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.terminate_voltage_mv),
+             (s_bq_diag_cache_ok && s_bq_diag_cache.state_data_valid) ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.taper_rate),
+             (s_bq_diag_cache_ok && s_bq_diag_cache.state_data_valid) ? "" : "invalid:",
+             static_cast<unsigned>(s_bq_diag_cache.taper_voltage_mv));
+    }
+
     s_battery_cache_ms = now;
 }
 
@@ -293,13 +350,18 @@ const char* value_battery_voltage()
     static char buf[24];
 
     const BatteryUiStatus& bat = battery_menu_sample();
-    if (!bat.valid || bat.mv_battery == 0) {
+    const uint32_t voltage_mv =
+        s_bq_diag_cache_ok && s_bq_diag_cache.voltage_valid
+            ? s_bq_diag_cache.voltage_mv
+            : bat.mv_battery;
+    if ((!bat.valid && !(s_bq_diag_cache_ok && s_bq_diag_cache.voltage_valid)) ||
+        voltage_mv == 0) {
         return "未知";
     }
 
     snprintf(buf, sizeof(buf), "%lu.%02luV",
-             static_cast<unsigned long>(bat.mv_battery / 1000),
-             static_cast<unsigned long>((bat.mv_battery % 1000) / 10));
+             static_cast<unsigned long>(voltage_mv / 1000),
+             static_cast<unsigned long>((voltage_mv % 1000) / 10));
 
     return buf;
 }
@@ -309,11 +371,15 @@ const char* value_battery_percent()
     static char buf[16];
 
     const BatteryUiStatus& bat = battery_menu_sample();
-    if (!bat.valid) {
+    const uint16_t soc =
+        s_bq_diag_cache_ok && s_bq_diag_cache.soc_valid
+            ? s_bq_diag_cache.soc_percent
+            : bat.percent;
+    if (!bat.valid && !(s_bq_diag_cache_ok && s_bq_diag_cache.soc_valid)) {
         return "未知";
     }
 
-    snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(bat.percent));
+    snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(soc));
     return buf;
 }
 
@@ -322,18 +388,22 @@ const char* value_battery_current()
     static char buf[20];
 
     const BatteryUiStatus& bat = battery_menu_sample();
-    if (!bat.valid) {
+    if (!bat.valid &&
+        !(s_bq_diag_cache_ok && s_bq_diag_cache.average_current_valid)) {
         return "未知";
     }
 
     if (bat.runtime_estimate_state ==
-        BatteryRuntimeEstimateState::BluetoothEstimated) {
+        BatteryRuntimeEstimateState::BluetoothEstimated &&
+        !(s_bq_diag_cache_ok && s_bq_diag_cache.average_current_valid)) {
         snprintf(buf,
                  sizeof(buf),
                  "约%dmA",
                  static_cast<int>(bat.average_current_ma));
     } else {
-        snprintf(buf, sizeof(buf), "%dmA", static_cast<int>(bat.average_current_ma));
+        if (!s_bq_diag_cache_ok || !s_bq_diag_cache.average_current_valid) return "--";
+        snprintf(buf, sizeof(buf), "%dmA",
+                 static_cast<int>(s_bq_diag_cache.average_current_ma));
     }
     return buf;
 }
@@ -401,21 +471,36 @@ const char* value_battery_capacity()
     static char buf[24];
 
     const BatteryUiStatus& bat = battery_menu_sample();
-    if (!bat.valid) {
-        return "未知";
-    }
+    if (!bat.valid && !s_bq_diag_cache_ok) return "未知";
 
-    if (bat.full_charge_capacity_mah > 0) {
+    const bool rm_valid = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.remaining_capacity_valid
+        : bat.remaining_capacity_valid;
+    const uint16_t rm = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.remaining_capacity_mah
+        : bat.remaining_capacity_mah;
+    const bool fcc_valid = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.full_charge_capacity_valid
+        : bat.full_charge_capacity_valid;
+    const uint16_t fcc = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.full_charge_capacity_mah
+        : bat.full_charge_capacity_mah;
+    const bool design_valid = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.design_capacity_valid
+        : bat.design_capacity_valid;
+    const uint16_t design = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.design_capacity_mah
+        : bat.design_capacity_mah;
+
+    if (!rm_valid) return "--";
+    if (fcc_valid && fcc > 0) {
         snprintf(buf, sizeof(buf), "%u/%umAh",
-                 static_cast<unsigned>(bat.remaining_capacity_mah),
-                 static_cast<unsigned>(bat.full_charge_capacity_mah));
-    } else if (bat.design_capacity_mah > 0) {
+                 static_cast<unsigned>(rm), static_cast<unsigned>(fcc));
+    } else if (design_valid && design > 0) {
         snprintf(buf, sizeof(buf), "%u/%umAh",
-                 static_cast<unsigned>(bat.remaining_capacity_mah),
-                 static_cast<unsigned>(bat.design_capacity_mah));
+                 static_cast<unsigned>(rm), static_cast<unsigned>(design));
     } else {
-        snprintf(buf, sizeof(buf), "%umAh",
-                 static_cast<unsigned>(bat.remaining_capacity_mah));
+        snprintf(buf, sizeof(buf), "%umAh", static_cast<unsigned>(rm));
     }
     return buf;
 }
@@ -423,21 +508,26 @@ const char* value_battery_capacity()
 const char* value_bq_flags_text()
 {
     const BatteryUiStatus& bat = battery_menu_sample();
-    if (!bat.valid) {
-        return "未知";
-    }
-    return bq27441_flags_to_text(bat.flags);
+    const bool flags_valid = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.flags_valid
+        : bat.valid;
+    const uint16_t flags = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.flags
+        : bat.flags;
+    if (!flags_valid) return "未知";
+    return bq27441_flags_to_text(flags);
 }
 
 const char* value_bq_design_capacity()
 {
     static char buf[16];
     const BatteryUiStatus& bat = battery_menu_sample();
-    const uint16_t driver_capacity = bq27441_design_capacity_mah();
+    const uint16_t driver_capacity =
+        s_bq_diag_cache_ok && s_bq_diag_cache.design_capacity_valid
+            ? s_bq_diag_cache.design_capacity_mah
+            : bq27441_design_capacity_mah();
     const uint16_t cap = driver_capacity ? driver_capacity : bat.design_capacity_mah;
-    if (cap == 0) {
-        return "未知";
-    }
+    if (cap == 0) return "未知";
     snprintf(buf, sizeof(buf), "%umAh", static_cast<unsigned>(cap));
     return buf;
 }
@@ -552,38 +642,33 @@ const char* value_bq_flags()
     static char buf[16];
 
     const BatteryUiStatus& bat = battery_menu_sample();
-    if (!bat.valid) {
-        return "未知";
-    }
+    const bool flags_valid = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.flags_valid
+        : bat.valid;
+    const uint16_t flags = s_bq_diag_cache_ok
+        ? s_bq_diag_cache.flags
+        : bat.flags;
+    if (!flags_valid) return "未知";
 
-    snprintf(buf, sizeof(buf), "0x%04X", static_cast<unsigned>(bat.flags));
+    snprintf(buf, sizeof(buf), "0x%04X", static_cast<unsigned>(flags));
     return buf;
 }
 
 const char* value_battery_state()
 {
     const BatteryUiStatus& bat = battery_menu_sample();
-
-    if (!bat.valid) {
+    if (!bat.valid && !(s_bq_diag_cache_ok && s_bq_diag_cache.soc_valid)) {
         return "未知";
     }
 
-    if (bat.percent >= 95) {
-        return "满电";
-    }
-
-    if (bat.percent >= 40) {
-        return "正常";
-    }
-
-    if (bat.percent >= 20) {
-        return "偏低";
-    }
-
-    if (bat.percent >= 10) {
-        return "低电量";
-    }
-
+    const uint16_t percent =
+        s_bq_diag_cache_ok && s_bq_diag_cache.soc_valid
+            ? s_bq_diag_cache.soc_percent
+            : bat.percent;
+    if (percent >= 95) return "满电";
+    if (percent >= 40) return "正常";
+    if (percent >= 20) return "偏低";
+    if (percent >= 10) return "低电量";
     return "过低";
 }
 
@@ -606,17 +691,21 @@ const char* value_charge_state()
         return "未知";
     }
 
+    if (chg.updated_ms == 0 || millis() - chg.updated_ms > 1200UL) {
+        return "状态超时";
+    }
     if (!chg.external_power_good) {
         return "未接电";
     }
-
+    if (chg.stat_blinking) {
+        return "暂停/故障闪烁";
+    }
     if (chg.charging) {
         return "充电中";
     }
 
-    // BQ25606 的 STAT 高电平通常表示充满/未充电。
-    // 菜单里用更保守的说法。
-    return "未充电";
+    // STAT 稳定高无法区分充电完成、充电禁用或休眠，不能直接标成满电。
+    return "完成/禁用/休眠";
 }
 
 const char* value_pg_level()
@@ -639,6 +728,125 @@ const char* value_chg_level()
     }
 
     return chg.chg_level ? "高" : "低";
+}
+
+const char* value_bq_stat_raw_level()
+{
+    const ChargerStatus& chg = charger_menu_status();
+    if (!chg.valid) return "未知";
+    return chg.stat_raw_high ? "高" : "低";
+}
+
+const char* value_charger_stat_diagnostic()
+{
+    const ChargerStatus& chg = charger_menu_status();
+    if (!chg.valid) return "读取失败";
+    if (chg.updated_ms == 0 || millis() - chg.updated_ms > 1200UL) return "状态超时";
+    if (!chg.external_power_good) return "无有效输入";
+    if (chg.stat_blinking) return "1Hz闪烁：暂停/故障";
+    return chg.stat_raw_high ? "稳定高：完成/禁用/休眠" : "稳定低：充电中";
+}
+
+const char* value_charger_stat_edges()
+{
+    const ChargerStatus& chg = charger_menu_status();
+    if (!chg.valid) return "未知";
+    static char buf[20];
+    snprintf(buf, sizeof(buf), "%u次",
+             static_cast<unsigned>(chg.stat_edge_count));
+    return buf;
+}
+
+const char* value_bq_current_read_status()
+{
+    (void)battery_menu_sample();
+    if (!s_bq_diag_cache_ok) return "诊断读取失败";
+    return s_bq_diag_cache.average_current_valid ? "有效" : "读取失败";
+}
+
+const char* value_bq_control_status()
+{
+    (void)battery_menu_sample();
+    static char buf[20];
+    if (!s_bq_diag_cache_ok || !s_bq_diag_cache.control_status_valid) return "读取失败";
+    snprintf(buf, sizeof(buf), "0x%04X",
+             static_cast<unsigned>(s_bq_diag_cache.control_status));
+    return buf;
+}
+
+const char* value_bq_op_config()
+{
+    (void)battery_menu_sample();
+    static char buf[20];
+    if (!s_bq_diag_cache_ok || !s_bq_diag_cache.op_config_valid) return "读取失败";
+    snprintf(buf, sizeof(buf), "0x%04X",
+             static_cast<unsigned>(s_bq_diag_cache.op_config));
+    return buf;
+}
+
+const char* value_bq_terminate_voltage()
+{
+    (void)battery_menu_sample();
+    static char buf[28];
+    if (!s_bq_diag_cache_ok || !s_bq_diag_cache.state_data_valid) return "读取失败";
+    snprintf(buf, sizeof(buf), "%u/%umV",
+             static_cast<unsigned>(s_bq_diag_cache.terminate_voltage_mv),
+             static_cast<unsigned>(s_bq_diag_cache.target_terminate_voltage_mv));
+    return buf;
+}
+
+const char* value_bq_taper_rate()
+{
+    static char buf[32];
+    (void)battery_menu_sample();
+    if (!s_bq_diag_cache_ok || !s_bq_diag_cache.state_data_valid ||
+        s_bq_diag_cache.taper_rate == 0) return "读取失败";
+
+    const uint16_t design_capacity =
+        s_bq_diag_cache.design_capacity_valid && s_bq_diag_cache.design_capacity_mah > 0
+            ? s_bq_diag_cache.design_capacity_mah
+            : s_bq_diag_cache.target_design_capacity_mah;
+    const uint32_t taper_current_ma =
+        (static_cast<uint32_t>(design_capacity) * 10UL +
+         s_bq_diag_cache.taper_rate / 2UL) /
+        s_bq_diag_cache.taper_rate;
+    snprintf(buf, sizeof(buf), "%u/%u≈%lumA",
+             static_cast<unsigned>(s_bq_diag_cache.taper_rate),
+             static_cast<unsigned>(s_bq_diag_cache.target_taper_rate),
+             static_cast<unsigned long>(taper_current_ma));
+    return buf;
+}
+
+const char* value_bq_taper_voltage()
+{
+    (void)battery_menu_sample();
+    static char buf[20];
+    if (!s_bq_diag_cache_ok || !s_bq_diag_cache.state_data_valid) return "读取失败";
+    snprintf(buf, sizeof(buf), "%umV",
+             static_cast<unsigned>(s_bq_diag_cache.taper_voltage_mv));
+    return buf;
+}
+
+const char* value_bq_config_match()
+{
+    (void)battery_menu_sample();
+    if (!s_bq_diag_cache_ok || !s_bq_diag_cache.state_data_valid ||
+        !s_bq_diag_cache.design_capacity_valid) return "读取不完整";
+
+    const bool match =
+        s_bq_diag_cache.design_capacity_mah == s_bq_diag_cache.target_design_capacity_mah &&
+        s_bq_diag_cache.terminate_voltage_mv == s_bq_diag_cache.target_terminate_voltage_mv &&
+        s_bq_diag_cache.taper_rate == s_bq_diag_cache.target_taper_rate;
+    return match ? "目标参数一致" : "与固件目标不一致";
+}
+
+const char* value_bq_config_attempt_state()
+{
+    (void)battery_menu_sample();
+    if (!s_bq_diag_cache_ok) return "诊断读取失败";
+    if (s_bq_diag_cache.config_ok_this_boot) return "本次开机已确认";
+    if (s_bq_diag_cache.config_attempted_this_boot) return "配置尝试未成功";
+    return "本次开机未执行";
 }
 
 const QuickMenuItem SYSTEM_ITEMS[] = {
@@ -689,10 +897,22 @@ const QuickMenuItem BATTERY_ITEMS[] = {
     {"健康度", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_battery_soh, nullptr, true, false},
     {"输入电源", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_external_power, nullptr, true, false},
     {"充电状态", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_charge_state, nullptr, true, false},
-    {"充电检测", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_chg_level, nullptr, true, false},
+    {"PGn电平", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_pg_level, nullptr, true, false},
+    {"CHG_STAT(MCP)", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_chg_level, nullptr, true, false},
+    {"BQ25606 STAT电平", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_stat_raw_level, nullptr, true, false},
+    {"STAT波形诊断", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_charger_stat_diagnostic, nullptr, true, false},
+    {"STAT边沿计数", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_charger_stat_edges, nullptr, true, false},
     {"GPOUT电平", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_gpout_level, nullptr, true, false},
     {"BQ标志", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_flags, nullptr, true, false},
     {"标志说明", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_flags_text, nullptr, true, false},
+    {"电流读取状态", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_current_read_status, nullptr, true, false},
+    {"BQ控制状态", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_control_status, nullptr, true, false},
+    {"BQ OpConfig", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_op_config, nullptr, true, false},
+    {"终止电压实际/目标", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_terminate_voltage, nullptr, true, false},
+    {"TaperRate实际/目标", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_taper_rate, nullptr, true, false},
+    {"TaperVoltage", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_taper_voltage, nullptr, true, false},
+    {"参数一致性", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_config_match, nullptr, true, false},
+    {"配置执行状态", QuickMenuItemType::Status, QuickMenuPage::BatteryInfo, "", value_bq_config_attempt_state, nullptr, true, false},
     {"返回", QuickMenuItemType::Back, QuickMenuPage::SystemInfo, "", nullptr, nullptr, true, false},
 };
 

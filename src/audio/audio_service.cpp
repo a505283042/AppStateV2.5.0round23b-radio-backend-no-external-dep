@@ -622,7 +622,7 @@ static bool audio_task_soft_stop_impl(bool fast_fade)
     }
   }
 
-  audio_stop();
+  const bool network_stopped = audio_stop();
   s_task_playing = false;
   s_task_paused = false;
   // 保持静音起步，让下一首自然淡入，避免首包 PCM 直接“拍”到喇叭上
@@ -632,11 +632,12 @@ static bool audio_task_soft_stop_impl(bool fast_fade)
   // 给零填充一个很短的生效窗口，进一步减少切歌 click/pop
   vTaskDelay(1);
 
-  LOGD("[音频] 软停止：有音频=%d 淡出次数=%u 耗时=%lums",
+  LOGD("[音频] 软停止：有音频=%d 网络任务已停止=%d 淡出次数=%u 耗时=%lums",
        had_audio ? 1 : 0,
+       network_stopped ? 1 : 0,
        (unsigned)fade_iters,
        (unsigned long)(millis() - t0));
-  return had_audio;
+  return network_stopped;
 }
 
 static bool audio_task_fetch_total_ms_impl(const char* path, uint32_t* out_total_ms) {
@@ -919,7 +920,7 @@ static void audio_task_entry(void*){
         audio_task_set_network_start_state(0, AudioNetworkStartPhase::Idle);
         audio_task_publish_seek_state(false, 0, 0, 0, AudioSeekResult::Idle);
 
-        audio_task_soft_stop_impl(true);
+        success = audio_task_soft_stop_impl(true);
 
         // 停止后只静音，不关断功放。
         // 关断功放留到整机关机时再做，避免下一次播放 SHDN 跳变产生 pop。
@@ -941,10 +942,12 @@ static void audio_task_entry(void*){
         // 播放前先保持功放静音，避免切歌/开机瞬态打到喇叭。
         audio_task_keep_amp_safe_muted();
 
+        bool previous_source_stopped = true;
         if (audio_is_playing() || s_task_playing || s_task_fade_gain > 0.0f) {
-          audio_task_soft_stop_impl(true);
+          previous_source_stopped = audio_task_soft_stop_impl(true);
         } else {
-          // 当前没在播时，仍清一下 DMA，但不要让新歌长期从极小音量起步
+          // 即使快照显示已停止，也检查并回收可能残留的 HLS 网络任务。
+          previous_source_stopped = audio_stop();
           s_task_fade_gain = 0.0f;
           s_task_last_fade_gain = 0.0f;
           s_task_paused = false;
@@ -957,7 +960,18 @@ static void audio_task_entry(void*){
         const bool is_network_mp3 = cmd.type == CMD_PLAY_STREAM_MP3;
         const bool is_network_flac = cmd.type == CMD_PLAY_STREAM_FLAC;
         const bool is_network_hls_aac = cmd.type == CMD_PLAY_STREAM_HLS_AAC;
-        if (is_network_mp3 || is_network_flac || is_network_hls_aac) {
+        if (!previous_source_stopped) {
+          s_task_network_codec = AudioNetworkCodecKind::None;
+          if (is_network_mp3 || is_network_flac || is_network_hls_aac) {
+            audio_task_set_network_start_state(cmd.request_id,
+                                               AudioNetworkStartPhase::Failed,
+                                               "previous_source_stop_failed");
+          } else {
+            audio_task_set_network_start_state(0, AudioNetworkStartPhase::Idle);
+          }
+          LOGW("[音频] 上一音源未完全停止，取消新播放请求=%lu",
+               (unsigned long)cmd.request_id);
+        } else if (is_network_mp3 || is_network_flac || is_network_hls_aac) {
           // MP3/FLAC WebDAV 认证由 AudioTask 设置；HLS 使用自身的 HTTP(S) 会话。
           if (!is_network_hls_aac) {
             audio_mp3_audiotools_source_set_auth(cmd.stream_username, cmd.stream_password);
@@ -1414,7 +1428,7 @@ static uint32_t audio_request_timeout_ms(AudioCmdType type)
 {
   switch (type) {
     case CMD_STOP:
-      return 3000;
+      return 5000;
     case CMD_PLAY:
       return 5000;
     case CMD_PLAY_STREAM_MP3:
@@ -1621,7 +1635,7 @@ bool audio_service_play_stream_flac_auth_async(const char* url,
 
 bool audio_service_stop(bool wait)
 {
-  // 先使正在连接/预缓冲的网络操作失效，AudioTask 会在短连接切片或读取循环中退出。
+  // 先使正在连接/预缓冲的网络操作失效；HLS 停止时还会主动中断活动 socket。
   audio_mp3_audiotools_source_cancel_operation();
 
   AudioRequest* request = audio_request_new(wait);
