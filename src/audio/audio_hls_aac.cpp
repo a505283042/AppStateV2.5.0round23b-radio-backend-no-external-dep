@@ -29,7 +29,8 @@ static constexpr size_t kInputBytes = 24U * 1024U;
 static constexpr size_t kPcmInitialBytes = 16U * 1024U;
 // 64 kbps / 7 s AAC segments are about 56 KB each; prefill roughly two segments.
 static constexpr size_t kStartupPrefillBytes = 96U * 1024U;
-static constexpr size_t kMaxSegmentBytes = 192U * 1024U;
+// 192 kbps / 10 s AAC segments (CNR live streams) are about 246 KB each.
+static constexpr size_t kMaxSegmentBytes = 384U * 1024U;
 static constexpr uint32_t kStartupTimeoutMs = 20000U;
 static constexpr uint32_t kNoDataTimeoutMs = 30000U;
 static constexpr uint32_t kConnectTimeoutMs = 10000U;
