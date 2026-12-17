@@ -29,6 +29,8 @@ static constexpr size_t kInputBytes = 24U * 1024U;
 static constexpr size_t kPcmInitialBytes = 16U * 1024U;
 // 64 kbps / 7 s AAC segments are about 56 KB each; prefill roughly two segments.
 static constexpr size_t kStartupPrefillBytes = 96U * 1024U;
+// Raw HTTP AAC-ADTS streams have no segment boundary; a small prefill keeps startup fast.
+static constexpr size_t kRawAacPrefillBytes = 16U * 1024U;
 // 192 kbps / 10 s AAC segments (CNR live streams) are about 246 KB each.
 static constexpr size_t kMaxSegmentBytes = 384U * 1024U;
 static constexpr uint32_t kStartupTimeoutMs = 20000U;
@@ -58,6 +60,7 @@ static Client* s_active_client = nullptr;
 static volatile uint32_t s_net_task_done_operation_id = 0;
 static volatile bool s_stop_requested = false;
 static String s_initial_url;
+static size_t s_prefill_threshold = kStartupPrefillBytes;
 static volatile bool s_active = false;
 static uint32_t s_operation_id = 0;
 static portMUX_TYPE s_snapshot_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -256,7 +259,7 @@ static bool ring_write(const uint8_t* data, size_t length)
     s_snapshot.available_bytes = static_cast<uint32_t>(now_count);
     s_snapshot.waiting_for_data = false;
     s_snapshot.last_data_ms = millis();
-    if (now_count >= kStartupPrefillBytes) s_snapshot.prefetch_complete = true;
+    if (now_count >= s_prefill_threshold) s_snapshot.prefetch_complete = true;
     portEXIT_CRITICAL(&s_snapshot_mux);
   }
   return written == length;
@@ -813,6 +816,183 @@ static void hls_network_task(void* arg)
   vTaskDelete(nullptr);
 }
 
+// Raw HTTP AAC-ADTS live stream (e.g. audio/aac Icecast/Revma endpoints).
+// The server keeps one long-lived HTTP response open; bytes are streamed straight into the ring.
+class RawAacSink : public Stream {
+ public:
+  RawAacSink(uint32_t operation_id, bool* got_data)
+      : operation_id_(operation_id), got_data_(got_data) {}
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+
+  size_t write(uint8_t value) override {
+    return write(&value, 1);
+  }
+
+  size_t write(const uint8_t* data, size_t length) override {
+    if (!data || !length || !operation_current() ||
+        operation_id_ != s_operation_id) return 0;
+    if (!ring_write(data, length)) return 0;
+    if (got_data_ && !*got_data_) *got_data_ = true;
+    return length;
+  }
+
+ private:
+  uint32_t operation_id_;
+  bool* got_data_;
+};
+
+template <typename ClientT>
+static bool raw_aac_stream_with_client(ClientT& client, const String& url,
+                                       uint32_t operation_id, int& status,
+                                       bool& got_data, bool& terminal)
+{
+  terminal = false;
+  HlsActiveClientGuard active_client(&client);
+  if (!active_client.active()) {
+    set_error("hls_active_client_busy");
+    return false;
+  }
+
+  HTTPClient http;
+  http.setConnectTimeout(kConnectTimeoutMs);
+  http.setTimeout(kSegmentReadTimeoutMs);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setUserAgent("Mozilla/5.0 (ESP32-S3; AAC Radio)");
+  if (!http.begin(client, url)) {
+    set_error("http_connect_failed");
+    return false;
+  }
+  static const char* kRawHeaders[] = {"Content-Type"};
+  http.collectHeaders(kRawHeaders, 1);
+
+  status = http.GET();
+  if (status < 200 || status >= 300) {
+    http.end();
+    return false;
+  }
+
+  String content_type = http.header("Content-Type");
+  content_type.toLowerCase();
+  if (content_type.startsWith("text/") || content_type.indexOf("mpegurl") >= 0) {
+    http.end();
+    set_error("aac_stream_not_audio");
+    terminal = true;
+    return false;
+  }
+
+  portENTER_CRITICAL(&s_snapshot_mux);
+  s_snapshot.open = true;
+  s_snapshot.transport_connected = true;
+  s_snapshot.reconnecting = false;
+  s_snapshot.eof = false;
+  portEXIT_CRITICAL(&s_snapshot_mux);
+
+  RawAacSink sink(operation_id, &got_data);
+  const int written = http.writeToStream(&sink);
+  http.end();
+
+  if (!operation_current() || operation_id != s_operation_id) return false;
+  if (written < 0 || !got_data) {
+    if (s_error[0] == '\0') set_error("stream_read_failed");
+    return false;
+  }
+  // 直播流不会正常结束；保留已写入的数据并交给外层重连。
+  return true;
+}
+
+static bool raw_aac_stream_fetch(const String& url, uint32_t operation_id,
+                                 int& status, bool& got_data, bool& terminal)
+{
+  if (!WiFi.isConnected()) {
+    set_error("wifi_disconnected");
+    return false;
+  }
+  if (url.startsWith("https://")) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(kSegmentReadTimeoutMs);
+    return raw_aac_stream_with_client(client, url, operation_id, status, got_data, terminal);
+  }
+  if (url.startsWith("http://")) {
+    WiFiClient client;
+    client.setTimeout(kSegmentReadTimeoutMs);
+    return raw_aac_stream_with_client(client, url, operation_id, status, got_data, terminal);
+  }
+  set_error("aac_stream_url_invalid");
+  terminal = true;
+  return false;
+}
+
+static bool http_status_is_retryable(int status)
+{
+  return status == 408 || status == 425 || status == 429 ||
+         (status >= 500 && status <= 599);
+}
+
+static void aac_raw_network_task(void* arg)
+{
+  const uint32_t operation_id = static_cast<uint32_t>(
+      reinterpret_cast<uintptr_t>(arg));
+  const String url = s_initial_url;
+  uint32_t last_success_ms = millis();
+
+  while (operation_current() && operation_id == s_operation_id) {
+    if (!WiFi.isConnected()) {
+      set_error("wifi_disconnected");
+      set_snapshot_flags(true, false, true, true, false);
+      delay_while_operation_current(1000U, operation_id);
+      if ((uint32_t)(millis() - last_success_ms) >= kNoDataTimeoutMs) break;
+      continue;
+    }
+
+    int status = 0;
+    bool got_data = false;
+    bool terminal = false;
+    const bool ok = raw_aac_stream_fetch(url, operation_id, status, got_data, terminal);
+    if (!operation_current() || operation_id != s_operation_id) break;
+
+    if (ok) {
+      clear_error();
+      last_success_ms = millis();
+    } else {
+      if (status >= 400) {
+        char error[48];
+        snprintf(error, sizeof(error), "http_status_%d", status);
+        set_error(error);
+        if (!http_status_is_retryable(status)) terminal = true;
+      } else if (!terminal && s_error[0] == '\0') {
+        set_error(got_data ? "stream_interrupted" : "stream_read_failed");
+      }
+      if (got_data) last_success_ms = millis();
+    }
+
+    if (terminal) {
+      set_snapshot_flags(true, false, false, false, false);
+      break;
+    }
+
+    set_snapshot_flags(true, false, true, true, false);
+    delay_while_operation_current(1000U, operation_id);
+    if ((uint32_t)(millis() - last_success_ms) >= kNoDataTimeoutMs) break;
+  }
+
+  portENTER_CRITICAL(&s_snapshot_mux);
+  s_snapshot.transport_connected = false;
+  if (!s_stop_requested && !s_snapshot.eof) s_snapshot.reconnecting = false;
+  portEXIT_CRITICAL(&s_snapshot_mux);
+
+  portENTER_CRITICAL(&s_snapshot_mux);
+  s_net_task = nullptr;
+  s_net_task_done_operation_id = operation_id;
+  portEXIT_CRITICAL(&s_snapshot_mux);
+  if (s_net_task_done) xSemaphoreGive(s_net_task_done);
+  vTaskDelete(nullptr);
+}
+
 static bool ensure_codec_registration()
 {
   if (s_codec_registered) return true;
@@ -1172,7 +1352,7 @@ static bool stop_network_task()
 
 }  // namespace
 
-bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
+static bool start_url_common(const char* url, uint32_t operation_id, bool raw_mode)
 {
   if (!audio_hls_aac_stop()) {
     set_error("hls_previous_network_task_busy");
@@ -1212,6 +1392,7 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
   s_decoder_kind = DecoderKind::None;
   s_decoder = nullptr;
   s_decode_error_count = 0;
+  s_prefill_threshold = raw_mode ? kRawAacPrefillBytes : kStartupPrefillBytes;
   s_initial_url = String(url);
 
   portENTER_CRITICAL(&s_snapshot_mux);
@@ -1222,7 +1403,9 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
 
   (void)xSemaphoreTake(s_net_task_done, 0);
   const BaseType_t created = xTaskCreatePinnedToCore(
-      hls_network_task, "HlsNetTask", kNetTaskStackBytes,
+      raw_mode ? aac_raw_network_task : hls_network_task,
+      raw_mode ? "AacNetTask" : "HlsNetTask",
+      kNetTaskStackBytes,
       reinterpret_cast<void*>(static_cast<uintptr_t>(operation_id)),
       3, &s_net_task, 1);
   if (created != pdPASS || !s_net_task) {
@@ -1274,12 +1457,23 @@ bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
 
   audio_i2s_reset_play_pos();
   s_active = true;
-  LOGI("[HLS] 起播成功：容器=%s 缓冲=%u/%u URL=%s",
+  LOGI("[HLS] 起播成功：模式=%s 容器=%s 缓冲=%u/%u URL=%s",
+       raw_mode ? "RAW-AAC" : "HLS",
        s_container == HlsContainer::MpegTs ? "MPEG-TS/AAC" : "AAC-ADTS",
        (unsigned)ring_count_snapshot(),
        (unsigned)kRingBytes,
        url);
   return true;
+}
+
+bool audio_hls_aac_start_url(const char* url, uint32_t operation_id)
+{
+  return start_url_common(url, operation_id, false);
+}
+
+bool audio_hls_aac_start_raw_url(const char* url, uint32_t operation_id)
+{
+  return start_url_common(url, operation_id, true);
 }
 
 bool audio_hls_aac_stop()
@@ -1305,6 +1499,7 @@ bool audio_hls_aac_stop()
   reset_ring();
   release_decode_buffers();
   s_initial_url = String();
+  s_prefill_threshold = kStartupPrefillBytes;
   set_snapshot_flags(false, false, false, false, false);
 
   LOGI("[HLS] 停止完成 op=%lu 总耗时=%lums",

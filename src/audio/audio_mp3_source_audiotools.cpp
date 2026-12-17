@@ -40,6 +40,7 @@ static uint32_t s_current_offset = 0;
 static uint32_t s_audio_data_offset = 0;
 static uint32_t s_header_content_length = 0;
 static uint32_t s_header_content_range_total = 0;
+static String s_header_content_type;
 static bool s_header_accept_ranges = false;
 static char s_last_error[64] = {0};
 
@@ -329,6 +330,7 @@ static bool read_response_header(const ParsedUrl& current, int& status_code, Str
 {
   s_header_content_length = 0;
   s_header_content_range_total = 0;
+  s_header_content_type.remove(0);
   s_header_accept_ranges = false;
   const uint32_t header_started_ms = millis();
   String line;
@@ -386,6 +388,7 @@ static bool read_response_header(const ParsedUrl& current, int& status_code, Str
         value.toLowerCase();
         s_header_accept_ranges = value.indexOf("bytes") >= 0;
       } else if (key == "content-type") {
+        s_header_content_type = value;
         LOGD("[电台] HTTP 内容类型：%s", value.c_str());
       } else if (key == "icy-name") {
         LOGD("[电台] ICY 名称: %s", value.c_str());
@@ -559,6 +562,17 @@ static bool open_http_stream_once(const char* url, uint32_t start_offset, uint32
   if (status_code < 200 || status_code >= 300) {
     set_http_status_error(status_code);
     LOGE("[电台] HTTP 状态异常=%d URL=%s", status_code, url);
+    g_client.stop();
+    return false;
+  }
+
+  // 携带 audio/aac 的直播流不是 MP3，交给电台层切到 AAC 直连后端。
+  String content_type = s_header_content_type;
+  content_type.toLowerCase();
+  if (content_type.indexOf("aac") >= 0) {
+    set_source_error("stream_aac_requires_aac_format");
+    LOGW("[电台] 服务器返回 AAC 流，需切换到 AAC 直连后端：Content-Type=%s",
+         s_header_content_type.c_str());
     g_client.stop();
     return false;
   }

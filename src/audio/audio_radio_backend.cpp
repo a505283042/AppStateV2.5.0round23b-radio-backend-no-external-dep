@@ -15,6 +15,7 @@ String s_region;
 bool s_inited = false;
 bool s_session_active = false;
 bool s_retry_waiting = false;
+bool s_force_raw_aac = false;
 uint32_t s_pending_request_id = 0;
 uint32_t s_pending_started_ms = 0;
 uint32_t s_retry_due_ms = 0;
@@ -135,9 +136,16 @@ static bool queue_current_station(bool retrying)
   uint32_t request_id = 0;
   const bool is_hls = s_format.equalsIgnoreCase("hls_aac") ||
                       s_url.endsWith(".m3u8");
+  const bool is_raw_aac = !is_hls &&
+      (s_force_raw_aac ||
+       s_format.equalsIgnoreCase("aac") ||
+       s_format.equalsIgnoreCase("aac_http") ||
+       s_format.equalsIgnoreCase("adts"));
   const bool queued = is_hls
       ? audio_service_play_stream_hls_async(s_url.c_str(), &request_id)
-      : audio_service_play_stream_mp3_async(s_url.c_str(), &request_id);
+      : (is_raw_aac
+          ? audio_service_play_stream_aac_async(s_url.c_str(), &request_id)
+          : audio_service_play_stream_mp3_async(s_url.c_str(), &request_id));
   if (!queued || request_id == 0) {
     return false;
   }
@@ -238,6 +246,7 @@ bool audio_radio_backend_start(const RadioItem& item)
   s_status = RadioBackendStatus{};
   s_session_active = true;
   s_retry_waiting = false;
+  s_force_raw_aac = false;
   s_pending_request_id = 0;
   s_pending_started_ms = 0;
   s_retry_due_ms = 0;
@@ -265,6 +274,7 @@ bool audio_radio_backend_stop()
   // 先关闭逻辑会话，再取消 AudioTask；这样取消快照返回时不会再次触发自动重连。
   s_session_active = false;
   s_retry_waiting = false;
+  s_force_raw_aac = false;
   s_pending_request_id = 0;
   s_pending_started_ms = 0;
   s_retry_due_ms = 0;
@@ -357,6 +367,20 @@ void audio_radio_backend_loop()
       LOGW("[电台] 异步起播失败：请求=%lu 原因=%s",
            (unsigned long)failed_request,
            error.c_str());
+
+      // MP3 后端发现响应为 audio/aac 时，自动切到 AAC 直连后端重试一次。
+      if (network.start_phase == AudioNetworkStartPhase::Failed &&
+          !s_force_raw_aac &&
+          error_is(error.c_str(), "stream_aac_requires_aac_format")) {
+        s_force_raw_aac = true;
+        LOGI("[电台] 检测到 AAC 直播流，自动切换 AAC 直连后端：名称=%s",
+             s_station.c_str());
+        if (!queue_current_station(s_retry_count > 0)) {
+          schedule_retry_or_fail("queue_failed");
+        }
+        return;
+      }
+
       schedule_retry_or_fail(error.c_str());
       return;
     }

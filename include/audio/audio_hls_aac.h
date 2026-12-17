@@ -27,6 +27,8 @@ struct AudioHlsAacSnapshot {
 // HLS live source: network prefetch task writes compressed AAC/TS bytes into PSRAM ring.
 // AudioTask owns the decoder and I2S output.
 bool audio_hls_aac_start_url(const char* url, uint32_t operation_id);
+// Raw HTTP AAC-ADTS live stream source (single long-lived GET, no playlist/segments).
+bool audio_hls_aac_start_raw_url(const char* url, uint32_t operation_id);
 bool audio_hls_aac_stop();
 bool audio_hls_aac_loop();
 AudioPlaybackEndReason audio_hls_aac_get_end_reason();

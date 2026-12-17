@@ -15,6 +15,7 @@
 - 本地 MP3、FLAC 播放
 - HTTP MP3 网络电台
 - HLS/M3U8 AAC 网络电台（AAC-ADTS、MPEG-TS/AAC）
+- HTTP 原始 AAC-ADTS 直播流电台（如 `content-type: audio/aac` 的直播地址）
 - NAS/HTTP MP3 文件播放
 - NAS/HTTP FLAC Range 播放
 - 本地与网络歌曲进度显示、拖动和长按快进/快退
@@ -360,7 +361,7 @@ Music Radio|http://192.168.1.10:8000/live.mp3|mp3|Local|/System/assets/radio/rad
 Ximalaya Music|https://live.ximalaya.com/radio-first-page-app/live/966/64.m3u8|hls_aac|网络电台|
 ```
 
-`format` 为 `mp3` 时走 HTTP MP3 流；为 `hls_aac` 时走 HLS/AAC 后端，URL 以 `.m3u8` 结尾时也会自动识别。当前支持直播 M3U8、AAC-ADTS 分片及 MPEG-TS/AAC；加密 HLS、fMP4 和 BYTERANGE 分片暂不支持。HLS 使用 PSRAM 环形缓冲，并在起播前预缓存约 96 KB 数据；分片先完整下载校验，再写入解码缓冲，避免断流时把半个分片混入连续音频。
+`format` 为 `mp3` 时走 HTTP MP3 流；为 `hls_aac` 时走 HLS/AAC 后端，URL 以 `.m3u8` 结尾时也会自动识别；为 `aac` 时走 HTTP 原始 AAC-ADTS 直播流后端（也接受 `aac_http`、`adts`，会自动跟随 301/302 跳转，起播前预缓存约 16 KB）。HLS 当前支持直播 M3U8、AAC-ADTS 分片及 MPEG-TS/AAC；加密 HLS、fMP4 和 BYTERANGE 分片暂不支持。HLS 使用 PSRAM 环形缓冲，并在起播前预缓存约 96 KB 数据；分片先完整下载校验，再写入解码缓冲，避免断流时把半个分片混入连续音频。
 
 电台列表可以从 Web 配置中心新建、编辑、排序和删除。读取旧文件时支持 UTF-8 BOM、注释行和旧版字段数量；个别不兼容行会被跳过并显示行号，不会让整个列表加载失败。台标可以使用远程 HTTP/HTTPS URL，或使用 `/System/assets/radio/` 下的本地文件。
 

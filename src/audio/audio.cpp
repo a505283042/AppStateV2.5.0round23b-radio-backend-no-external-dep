@@ -585,6 +585,23 @@ bool audio_play_stream_hls_aac(const char* url, uint32_t operation_id)
   return ok;
 }
 
+bool audio_play_stream_aac(const char* url, uint32_t operation_id)
+{
+  if (!audio_stop()) {
+    LOGW("[音频] 上一 HLS 网络任务尚未退出，取消新音源启动");
+    return false;
+  }
+  audio_clear_end_state_for_new_play();
+  audio_reset_play_pos();
+  audio_set_total_ms(0);
+  if (!url || !*url) return false;
+
+  LOGI("[音频] 播放 HTTP AAC 电台：%s", url);
+  const bool ok = audio_hls_aac_start_raw_url(url, operation_id);
+  if (ok) g_dec = DEC_HLS_AAC;
+  return ok;
+}
+
 void audio_loop()
 {
   if (g_dec == DEC_HLS_AAC) {

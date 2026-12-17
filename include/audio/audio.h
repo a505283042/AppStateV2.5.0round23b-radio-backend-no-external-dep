@@ -35,6 +35,7 @@ bool audio_play_stream_mp3(const char* url, uint32_t operation_id); // HTTP MP3 
 bool audio_play_stream_mp3_from_offset(const char* url, uint32_t start_offset, uint32_t operation_id); // HTTP MP3 Range 跳过 ID3 起播
 bool audio_play_stream_flac(const char* url, uint32_t operation_id); // HTTP Range FLAC 文件
 bool audio_play_stream_hls_aac(const char* url, uint32_t operation_id); // HLS live AAC / MPEG-TS AAC
+bool audio_play_stream_aac(const char* url, uint32_t operation_id); // HTTP 原始 AAC-ADTS 直播流
 void audio_loop();
 bool audio_is_playing();
 bool audio_is_seekable();
