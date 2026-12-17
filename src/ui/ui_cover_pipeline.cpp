@@ -164,6 +164,31 @@ static void cover_downscale_bilinear(LGFX_Sprite& src, LGFX_Sprite& dst, int dst
 }
 
 // 将封面图像缩放并渲染到目标精灵对（原始 + 带遮罩）中
+// 解码时直接按居中裁切比例缩放，避免大图先按 1:1 只画出左上角。
+static bool cover_blit_decoder_scaled(const uint8_t* ptr, size_t len, bool is_png,
+                                      int srcW, int srcH,
+                                      LGFX_Sprite& dst_cover, LGFX_Sprite& dst_masked)
+{
+  dst_cover.fillScreen(TFT_BLACK);
+  const float sx = (float)COVER_SIZE / (float)srcW;
+  const float sy = (float)COVER_SIZE / (float)srcH;
+  const float scale = sx > sy ? sx : sy;
+  const int draw_w = (int)(srcW * scale + 0.5f);
+  const int draw_h = (int)(srcH * scale + 0.5f);
+  const int off_x = (COVER_SIZE - draw_w) / 2;
+  const int off_y = (COVER_SIZE - draw_h) / 2;
+  // LovyanGFX 默认 scale=1 时 maxWidth/maxHeight 只做裁剪不缩放，这里必须显式传 scale。
+  const bool ok = is_png
+      ? dst_cover.drawPng(ptr, len, off_x, off_y, COVER_SIZE, COVER_SIZE, 0, 0, scale, scale)
+      : dst_cover.drawJpg(ptr, len, off_x, off_y, COVER_SIZE, COVER_SIZE, 0, 0, scale, scale);
+  if (ok) {
+    dst_masked.fillScreen(TFT_BLACK);
+    dst_cover.pushSprite(&dst_masked, 0, 0);
+    dst_masked.fillRectAlpha(0, 0, COVER_SIZE, COVER_SIZE, 128, TFT_BLACK);
+  }
+  return ok;
+}
+
 static bool cover_blit_scaled_to_pair(const uint8_t* ptr, size_t len, bool is_png,
                                       LGFX_Sprite& dst_cover, LGFX_Sprite& dst_masked)
 {
@@ -183,15 +208,7 @@ static bool cover_blit_scaled_to_pair(const uint8_t* ptr, size_t len, bool is_pn
   }
 
   if (srcW > 800 || srcH > 800) {
-    dst_cover.fillScreen(TFT_BLACK);
-    bool ok = is_png ? dst_cover.drawPng(ptr, len, 0, 0, COVER_SIZE, COVER_SIZE)
-                     : dst_cover.drawJpg(ptr, len, 0, 0, COVER_SIZE, COVER_SIZE);
-    if (ok) {
-      dst_masked.fillScreen(TFT_BLACK);
-      dst_cover.pushSprite(&dst_masked, 0, 0);
-      dst_masked.fillRectAlpha(0, 0, COVER_SIZE, COVER_SIZE, 128, TFT_BLACK);
-    }
-    return ok;
+    return cover_blit_decoder_scaled(ptr, len, is_png, srcW, srcH, dst_cover, dst_masked);
   }
 
   LGFX_Sprite tmp(&tft);
@@ -200,16 +217,7 @@ static bool cover_blit_scaled_to_pair(const uint8_t* ptr, size_t len, bool is_pn
 
   if (!tmp.createSprite(srcW, srcH)) {
     LOGW("[封面] tmp.创建Sprite(%d,%d) 失败 -> 回退 crop", srcW, srcH);
-    dst_cover.fillScreen(TFT_BLACK);
-    bool ok = is_png ? dst_cover.drawPng(ptr, len, 0, 0, COVER_SIZE, COVER_SIZE)
-                    : dst_cover.drawJpg(ptr, len, 0, 0, COVER_SIZE, COVER_SIZE);
-    cover_downscale_bilinear(tmp, dst_cover, COVER_SIZE, true);
-    if (ok) {
-      dst_masked.fillScreen(TFT_BLACK);
-      dst_cover.pushSprite(&dst_masked, 0, 0);
-      dst_masked.fillRectAlpha(0, 0, COVER_SIZE, COVER_SIZE, 128, TFT_BLACK);
-    }
-    return ok;
+    return cover_blit_decoder_scaled(ptr, len, is_png, srcW, srcH, dst_cover, dst_masked);
   }
 
   tmp.fillScreen(TFT_BLACK);
