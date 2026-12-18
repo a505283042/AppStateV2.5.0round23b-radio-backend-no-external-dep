@@ -88,6 +88,7 @@ struct AudioRequest {
   uint32_t playback_revision = 0; // seek 必须与入队时的歌曲世代一致
   uint32_t network_operation_id = 0;
   bool stream_probe_audio_offset = false;
+  bool output_route_noop_if_same = false;
   AudioOutputRoute output_route = AudioOutputRoute::Speaker;
   bool enabled = false;
   uint8_t volume = 0;
@@ -1226,17 +1227,25 @@ static void audio_task_entry(void*){
                (unsigned long)cmd.request_id);
         }
       } else if (cmd.type == CMD_SET_OUTPUT_ROUTE) {
-        // 路由切换期间先静音，避免功放、蓝牙和模拟输入切换产生瞬态噪声。
-        audio_task_keep_amp_safe_muted();
-        success = audio_output_route_apply_from_audio_task(cmd.output_route);
+        const bool route_unchanged =
+            cmd.output_route_noop_if_same &&
+            audio_output_route_get() == cmd.output_route;
+        if (route_unchanged) {
+          // 在 AudioTask 串行上下文内确认已在目标路线，跳过硬件重切。
+          success = true;
+        } else {
+          // 路由切换期间先静音，避免功放、蓝牙和模拟输入切换产生瞬态噪声。
+          audio_task_keep_amp_safe_muted();
+          success = audio_output_route_apply_from_audio_task(cmd.output_route);
 
-        if (success && audio_output_route_is_speaker()) {
-          // 切回功放时等待模拟链路稳定，再根据当前播放状态决定是否取消静音。
-          audio_task_wait_with_playback(150);
-          if ((audio_is_playing() || s_task_playing) && !s_task_paused && s_task_fade_gain > 0.0f) {
-            audio_task_unmute_amp_if_route_allows();
-          } else {
-            audio_task_keep_amp_safe_muted();
+          if (success && audio_output_route_is_speaker()) {
+            // 切回功放时等待模拟链路稳定，再根据当前播放状态决定是否取消静音。
+            audio_task_wait_with_playback(150);
+            if ((audio_is_playing() || s_task_playing) && !s_task_paused && s_task_fade_gain > 0.0f) {
+              audio_task_unmute_amp_if_route_allows();
+            } else {
+              audio_task_keep_amp_safe_muted();
+            }
           }
         }
 
@@ -1779,7 +1788,8 @@ static bool audio_service_dispatch_control(AudioCmdType type,
                                            bool enabled,
                                            AudioOutputRoute route,
                                            uint8_t volume,
-                                           bool wait)
+                                           bool wait,
+                                           bool output_route_noop_if_same = false)
 {
   AudioRequest* request = audio_request_new(wait);
   if (!request) return false;
@@ -1788,6 +1798,7 @@ static bool audio_service_dispatch_control(AudioCmdType type,
   request->enabled = enabled;
   request->output_route = route;
   request->volume = volume;
+  request->output_route_noop_if_same = output_route_noop_if_same;
 
   const bool ok = dispatch_request(request, wait);
   audio_request_release(request);
@@ -1862,6 +1873,17 @@ bool audio_service_set_output_route(AudioOutputRoute route, bool wait)
     return false;
   }
   return audio_service_dispatch_control(CMD_SET_OUTPUT_ROUTE, false, route, 0, wait);
+}
+
+bool audio_service_set_output_route_idempotent(AudioOutputRoute route, bool wait)
+{
+  if (route != AudioOutputRoute::HeadphoneOnly &&
+      route != AudioOutputRoute::Speaker &&
+      route != AudioOutputRoute::BluetoothTx) {
+    LOGW("[音频] 拒绝无效输出路线=%u", (unsigned)route);
+    return false;
+  }
+  return audio_service_dispatch_control(CMD_SET_OUTPUT_ROUTE, false, route, 0, wait, true);
 }
 
 bool audio_service_set_amp_mute(bool enabled, bool wait)

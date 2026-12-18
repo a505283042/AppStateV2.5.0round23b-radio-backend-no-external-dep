@@ -1839,16 +1839,17 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
       <summary>音频输出</summary>
       <div class="setting-body">
         <div class="row"><label>输出路径</label>
-          <select id="audio_output_route">
-            <option value="headphone">耳机</option>
-            <option value="speaker">功放</option>
-            <option value="bluetooth">蓝牙</option>
+          <select id="audio_output_route" onchange="onAudioOutputRouteChange()">
+            <option value="headphone">仅耳机（耳机/Line out）</option>
+            <option value="speaker">耳机+功放</option>
+            <option value="bluetooth">耳机+蓝牙发射</option>
           </select>
         </div>
         <div class="row"><label>当前状态</label><div class="status-value" id="audioOutputStatusText">正在读取...</div></div>
+        <div class="muted small" style="margin-bottom:12px">3.5mm 耳机/Line out 始终常通；这里选择是否同时输出到功放或蓝牙发射。</div>
         <div class="actions">
           <button id="audioOutputApplyBtn" onclick="applyAudioOutputRoute()">应用路径</button>
-          <button class="secondary" onclick="loadAudioOutputStatus(true)">刷新</button>
+          <button class="secondary" onclick="refreshAudioOutputStatus()">刷新</button>
         </div>
       </div>
     </details>
@@ -1957,8 +1958,13 @@ async function fetchWithTimeout(url, options={}, timeoutMs=3500){
 let settingsRescanning = false;
 let scanStatusBusy = false;
 let audioOutputBusy = false;
+let audioOutputRouteDirty = false;
+let audioOutputStatusRequestSeq = 0;
+let audioOutputStatusRequestInFlight = false;
+let audioOutputStatusRefreshPending = false;
 let btDeviceAutoQueryPending = false;
 let lastAudioOutputStatus = null;
+const AUDIO_OUTPUT_ROUTE_LABELS = {headphone:'仅耳机', speaker:'耳机+功放', bluetooth:'耳机+蓝牙'};
 let systemDiagnosticsBusy = false;
 let lastSystemDiagnosticsAt = 0;
 let wifiConfigBusy = false;
@@ -3274,15 +3280,40 @@ function btDeviceStateLabel(state){
   return labels[state] || '未知';
 }
 
+function audioOutputRouteLabel(key){
+  return AUDIO_OUTPUT_ROUTE_LABELS[key] || key || '-';
+}
+
+function syncAudioOutputRouteApplyState(){
+  const btn = document.getElementById('audioOutputApplyBtn');
+  const route = document.getElementById('audio_output_route');
+  if(btn){
+    btn.disabled = audioOutputBusy;
+    btn.textContent = audioOutputBusy ? '切换中...' : '应用路径';
+  }
+  if(route) route.disabled = audioOutputBusy;
+}
+
+function onAudioOutputRouteChange(){
+  const select = document.getElementById('audio_output_route');
+  const current = lastAudioOutputStatus && lastAudioOutputStatus.route;
+  audioOutputRouteDirty = !!(select && (!current || select.value !== current));
+  syncAudioOutputRouteApplyState();
+}
+
 function setAudioOutputBusy(busy){
   audioOutputBusy = !!busy;
-  ['audioOutputApplyBtn','ampMuteApplyBtn','btQueryBtn','btPairBtn','btRestartBtn']
+  if(audioOutputBusy){
+    // 切换期间暂停状态轮询，并让在途的旧查询结果失效。
+    audioOutputStatusRequestSeq++;
+    audioOutputStatusRefreshPending = false;
+  }
+  ['ampMuteApplyBtn','btQueryBtn','btPairBtn','btRestartBtn']
     .forEach(id=>{
       const el = document.getElementById(id);
       if(el) el.disabled = audioOutputBusy;
     });
-  const route = document.getElementById('audio_output_route');
-  if(route) route.disabled = audioOutputBusy;
+  syncAudioOutputRouteApplyState();
   const amp = document.getElementById('amp_muted');
   if(amp) amp.disabled = audioOutputBusy || !(lastAudioOutputStatus && lastAudioOutputStatus.can_amp_control);
   const pcm = document.getElementById('bt_pcm_level');
@@ -3299,11 +3330,17 @@ function renderAudioOutputStatus(j){
   lastAudioOutputStatus = j;
   const routeKey = j.route || 'speaker';
   const route = document.getElementById('audio_output_route');
-  if(route && !audioOutputBusy) route.value = routeKey;
+  if(route && !audioOutputBusy){
+    if(!audioOutputRouteDirty){
+      route.value = routeKey;
+    }else if(route.value === routeKey){
+      // 实际路径已经变成用户选中的路径，清除 Dirty 让后续轮询恢复同步。
+      audioOutputRouteDirty = false;
+    }
+  }
 
   const status = document.getElementById('audioOutputStatusText');
-  const routeLabels = {headphone:'耳机', speaker:'功放', bluetooth:'蓝牙'};
-  if(status) status.textContent = j.bt_restart_in_progress ? '蓝牙重启中' : (routeLabels[routeKey] || '-');
+  if(status) status.textContent = j.bt_restart_in_progress ? '蓝牙重启中' : (j.route_label || audioOutputRouteLabel(routeKey));
 
   const speakerCard = document.getElementById('speakerSettingsCard');
   const bluetoothCard = document.getElementById('bluetoothSettingsCard');
@@ -3361,14 +3398,37 @@ function renderAudioOutputStatus(j){
 }
 
 async function loadAudioOutputStatus(silent=false){
+  if(audioOutputBusy) return;
+  if(audioOutputStatusRequestInFlight){
+    // 同一时刻只允许一个状态请求在途，避免弱网下轮询互相作废；
+    // 手动刷新排队到当前请求结束后再执行。
+    if(!silent) audioOutputStatusRefreshPending = true;
+    return;
+  }
+  audioOutputStatusRequestInFlight = true;
+  const seq = ++audioOutputStatusRequestSeq;
   try{
-    const r = await fetch('/api/audio-output/status', {cache:'no-store'});
+    const r = await fetchWithTimeout('/api/audio-output/status', {cache:'no-store'}, 4000);
     const j = await r.json();
+    if(seq !== audioOutputStatusRequestSeq || audioOutputBusy) return;
     if(j && j.ok) renderAudioOutputStatus(j);
     else if(!silent) alert((j && j.message) || '音频输出状态读取失败');
   }catch(e){
+    if(seq !== audioOutputStatusRequestSeq || audioOutputBusy) return;
     if(!silent) alert('音频输出状态读取失败');
+  }finally{
+    audioOutputStatusRequestInFlight = false;
+    if(audioOutputStatusRefreshPending && !audioOutputBusy){
+      audioOutputStatusRefreshPending = false;
+      loadAudioOutputStatus(false);
+    }
   }
+}
+
+async function refreshAudioOutputStatus(){
+  if(audioOutputBusy) return;
+  audioOutputRouteDirty = false;
+  await loadAudioOutputStatus(false);
 }
 
 async function postAudioOutput(url, params={}, timeoutMs=5000){
@@ -3391,12 +3451,13 @@ async function applyAudioOutputRoute(){
   if(audioOutputBusy) return;
   const select = document.getElementById('audio_output_route');
   const target = select ? select.value : 'speaker';
-  const labels = {headphone:'耳机', speaker:'功放', bluetooth:'蓝牙'};
+  const current = lastAudioOutputStatus && lastAudioOutputStatus.route;
 
-  // 不使用可能已经过期的 lastAudioOutputStatus 拦截请求。
-  // 上一次状态刷新失败时，旧状态正是“刷新页面后才能切回来”的根因。
-  if(!confirm(`确认切换音频输出到“${labels[target] || target}”？`)){
-    if(lastAudioOutputStatus && select) select.value = lastAudioOutputStatus.route;
+  // 不依据缓存的 lastAudioOutputStatus 拦截请求；是否需要切换硬件由设备端判断。
+  if(!confirm(`确认切换音频输出到“${audioOutputRouteLabel(target)}”？`)){
+    audioOutputRouteDirty = false;
+    if(select && current) select.value = current;
+    syncAudioOutputRouteApplyState();
     return;
   }
 
@@ -3404,7 +3465,12 @@ async function applyAudioOutputRoute(){
   setAudioOutputBusy(true);
   try{
     result = await postAudioOutput('/api/audio-output/route', {route:target}, 12000);
-    if(!result || !result.ok){
+    if(result && result.ok && result.route === target){
+      audioOutputRouteDirty = false;
+    }else if(result && result.ok){
+      audioOutputRouteDirty = false;
+      alert(`设备实际输出路径为“${audioOutputRouteLabel(result.route)}”，与目标“${audioOutputRouteLabel(target)}”不一致，正在重新读取状态`);
+    }else{
       alert((result && result.message) || '输出路径切换失败');
     }
   }catch(e){
@@ -3412,7 +3478,13 @@ async function applyAudioOutputRoute(){
   }finally{
     setAudioOutputBusy(false);
     if(result && result.ok && result.route){
+      // 即使实际路径与目标不一致，也先把设备返回的真实路径同步到页面。
       renderAudioOutputStatus(result);
+    }else{
+      // 失败时先恢复下拉框再重新查询设备真实状态。
+      audioOutputRouteDirty = false;
+      if(select && current) select.value = current;
+      syncAudioOutputRouteApplyState();
     }
     await refreshAudioOutputAfterAction();
   }
@@ -3580,8 +3652,7 @@ function renderSystemDiagnostics(j){
   diagSetText('diagNetwork', network.connected
     ? `${network.mode || '-'} · ${network.ip || '-'}${rssi ? ` · ${rssi}dBm` : ''}`
     : '未连接');
-  const routeLabels = {headphone:'耳机', speaker:'功放', bluetooth:'蓝牙'};
-  diagSetText('diagAudio', `${routeLabels[audio.route] || '-'} · 音量${Number(audio.volume) || 0}% · ${audio.playing ? (audio.paused ? '暂停' : '播放') : '停止'}`);
+  diagSetText('diagAudio', `${audioOutputRouteLabel(audio.route)} · 音量${Number(audio.volume) || 0}% · ${audio.playing ? (audio.paused ? '暂停' : '播放') : '停止'}`);
   diagSetText('diagUpdatedText', '已刷新');
 }
 function formatDiagVoltage(mv){

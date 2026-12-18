@@ -4718,16 +4718,25 @@ static void web_handle_audio_output_route()
   String key = web_trim_copy(s_server.arg("route"));
   key.toLowerCase();
 
-  bool accepted = false;
+  AudioOutputRoute target = AudioOutputRoute::Speaker;
   if (key == "headphone") {
-    accepted = audio_output_route_select_headphone_only();
+    target = AudioOutputRoute::HeadphoneOnly;
   } else if (key == "speaker") {
-    accepted = audio_output_route_select_speaker();
+    target = AudioOutputRoute::Speaker;
   } else if (key == "bluetooth") {
-    accepted = audio_output_route_select_bluetooth_tx();
+    target = AudioOutputRoute::BluetoothTx;
   } else {
     web_send_json_err("音频输出路径无效", 400);
     return;
+  }
+
+  bool accepted = false;
+  if (target == AudioOutputRoute::HeadphoneOnly) {
+    accepted = audio_output_route_select_headphone_only();
+  } else if (target == AudioOutputRoute::Speaker) {
+    accepted = audio_output_route_select_speaker();
+  } else {
+    accepted = audio_output_route_select_bluetooth_tx();
   }
 
   if (!accepted) {

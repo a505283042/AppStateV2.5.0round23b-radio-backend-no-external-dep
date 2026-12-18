@@ -112,8 +112,9 @@ const char* route_label(AudioOutputRoute route)
 
 bool set_route(AudioOutputRoute route)
 {
-    // 路由状态和相关硬件切换统一交给 AudioTask 串行执行。
-    return audio_service_set_output_route(route, true);
+    // 路由状态和相关硬件切换统一交给 AudioTask 串行执行；
+    // 已在目标路线时由 AudioTask 跳过硬件重切，避免重复切换造成瞬态静音。
+    return audio_service_set_output_route_idempotent(route, true);
 }
 
 bool route_allows_amp()

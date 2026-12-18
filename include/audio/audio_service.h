@@ -123,6 +123,8 @@ uint32_t audio_service_playback_revision(void);
 
 // 音频输出硬件控制统一由 AudioTask 执行。
 bool audio_service_set_output_route(AudioOutputRoute route, bool wait = true);
+// 已处于目标路线时由 AudioTask 串行判断并跳过硬件重切，避免重复切换造成瞬态静音。
+bool audio_service_set_output_route_idempotent(AudioOutputRoute route, bool wait = true);
 bool audio_service_set_amp_mute(bool enabled, bool wait = true);
 bool audio_service_set_amp_shutdown(bool enabled, bool wait = true);
 bool audio_service_set_user_volume(uint8_t value, bool wait = true);
