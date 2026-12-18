@@ -1839,7 +1839,7 @@ static const char WEBCTRL_SETTINGS_HTML[] PROGMEM = R"HTML(
       <summary>音频输出</summary>
       <div class="setting-body">
         <div class="row"><label>输出路径</label>
-          <select id="audio_output_route">
+          <select id="audio_output_route" onchange="handleAudioOutputRouteChange()">
             <option value="headphone">耳机</option>
             <option value="speaker">功放</option>
             <option value="bluetooth">蓝牙</option>
@@ -1959,6 +1959,11 @@ let scanStatusBusy = false;
 let audioOutputBusy = false;
 let btDeviceAutoQueryPending = false;
 let lastAudioOutputStatus = null;
+// 下拉框是待应用的用户选择，实际路线仍由设备状态决定。
+let pendingAudioOutputRoute = null;
+let audioOutputStatusRequestSeq = 0;
+let audioOutputStatusAppliedSeq = 0;
+const AUDIO_OUTPUT_ROUTE_LABELS = {headphone:'耳机', speaker:'功放', bluetooth:'蓝牙'};
 let systemDiagnosticsBusy = false;
 let lastSystemDiagnosticsAt = 0;
 let wifiConfigBusy = false;
@@ -3275,6 +3280,8 @@ function btDeviceStateLabel(state){
 }
 
 function setAudioOutputBusy(busy){
+  // 操作开始前发出的 GET 即使在 POST 完成后才返回，也不能覆盖新的状态。
+  if(busy && !audioOutputBusy) audioOutputStatusAppliedSeq = ++audioOutputStatusRequestSeq;
   audioOutputBusy = !!busy;
   ['audioOutputApplyBtn','ampMuteApplyBtn','btQueryBtn','btPairBtn','btRestartBtn']
     .forEach(id=>{
@@ -3295,15 +3302,36 @@ function syncBtPcmText(){
   if(slider && text) text.textContent = `${slider.value}/${slider.max || 35}`;
 }
 
+function syncAudioOutputRouteSelection(){
+  const j = lastAudioOutputStatus;
+  const routeKey = j ? j.route : null;
+  // 如果实际路线已达到目标（包括超时后重新查询），无需继续保留待应用状态。
+  if(pendingAudioOutputRoute === routeKey) pendingAudioOutputRoute = null;
+  const route = document.getElementById('audio_output_route');
+  const selectedRoute = pendingAudioOutputRoute || routeKey;
+  if(route && selectedRoute && !audioOutputBusy) route.value = selectedRoute;
+
+  const status = document.getElementById('audioOutputStatusText');
+  if(status){
+    const actual = !j ? '正在读取...'
+      : (j.bt_restart_in_progress ? '蓝牙重启中' : (AUDIO_OUTPUT_ROUTE_LABELS[routeKey] || '-'));
+    status.textContent = actual + (pendingAudioOutputRoute
+      ? `（待应用：${AUDIO_OUTPUT_ROUTE_LABELS[pendingAudioOutputRoute]}）` : '');
+  }
+}
+
+function handleAudioOutputRouteChange(){
+  if(audioOutputBusy) return;
+  const route = document.getElementById('audio_output_route');
+  if(!route) return;
+  pendingAudioOutputRoute = route.value;
+  syncAudioOutputRouteSelection();
+}
+
 function renderAudioOutputStatus(j){
   lastAudioOutputStatus = j;
   const routeKey = j.route || 'speaker';
-  const route = document.getElementById('audio_output_route');
-  if(route && !audioOutputBusy) route.value = routeKey;
-
-  const status = document.getElementById('audioOutputStatusText');
-  const routeLabels = {headphone:'耳机', speaker:'功放', bluetooth:'蓝牙'};
-  if(status) status.textContent = j.bt_restart_in_progress ? '蓝牙重启中' : (routeLabels[routeKey] || '-');
+  syncAudioOutputRouteSelection();
 
   const speakerCard = document.getElementById('speakerSettingsCard');
   const bluetoothCard = document.getElementById('bluetoothSettingsCard');
@@ -3361,13 +3389,21 @@ function renderAudioOutputStatus(j){
 }
 
 async function loadAudioOutputStatus(silent=false){
+  // 正在执行音频输出操作时不发起新的状态轮询。
+  if(audioOutputBusy) return;
+  const requestSeq = ++audioOutputStatusRequestSeq;
   try{
-    const r = await fetch('/api/audio-output/status', {cache:'no-store'});
+    const r = await fetchWithTimeout('/api/audio-output/status', {cache:'no-store'}, 5000);
     const j = await r.json();
-    if(j && j.ok) renderAudioOutputStatus(j);
-    else if(!silent) alert((j && j.message) || '音频输出状态读取失败');
+    if(audioOutputBusy || requestSeq <= audioOutputStatusAppliedSeq) return;
+    if(j && j.ok){
+      audioOutputStatusAppliedSeq = requestSeq;
+      renderAudioOutputStatus(j);
+    }else if(!silent) alert((j && j.message) || '音频输出状态读取失败');
   }catch(e){
-    if(!silent) alert('音频输出状态读取失败');
+    if(!silent && !audioOutputBusy && requestSeq > audioOutputStatusAppliedSeq){
+      alert('音频输出状态读取失败');
+    }
   }
 }
 
@@ -3391,21 +3427,23 @@ async function applyAudioOutputRoute(){
   if(audioOutputBusy) return;
   const select = document.getElementById('audio_output_route');
   const target = select ? select.value : 'speaker';
-  const labels = {headphone:'耳机', speaker:'功放', bluetooth:'蓝牙'};
-
   // 不使用可能已经过期的 lastAudioOutputStatus 拦截请求。
-  // 上一次状态刷新失败时，旧状态正是“刷新页面后才能切回来”的根因。
-  if(!confirm(`确认切换音频输出到“${labels[target] || target}”？`)){
-    if(lastAudioOutputStatus && select) select.value = lastAudioOutputStatus.route;
+  if(!confirm(`确认切换音频输出到“${AUDIO_OUTPUT_ROUTE_LABELS[target] || target}”？`)){
+    pendingAudioOutputRoute = null;
+    syncAudioOutputRouteSelection();
     return;
   }
 
+  // 请求失败时保留目标，便于重试；只根据设备返回的实际路线清除它。
+  pendingAudioOutputRoute = target;
   let result = null;
   setAudioOutputBusy(true);
   try{
     result = await postAudioOutput('/api/audio-output/route', {route:target}, 12000);
     if(!result || !result.ok){
       alert((result && result.message) || '输出路径切换失败');
+    }else if(result.route !== target){
+      alert('设备返回的实际输出路径与目标不一致，正在重新查询实际状态');
     }
   }catch(e){
     alert('输出路径切换结果读取失败，正在重新查询实际状态');
